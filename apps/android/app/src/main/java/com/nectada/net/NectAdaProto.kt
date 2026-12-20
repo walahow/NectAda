@@ -1,0 +1,486 @@
+package com.nectada.net
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import java.io.EOFException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+
+/**
+ * Exact Kotlin mirror of `crates/nectada-proto/src/lib.rs` (Protocol v1).
+ * All multi-byte binary fields are little-endian.
+ */
+object NectAdaProto {
+    const val CONTROL_PORT: Int = 49200
+    const val MEDIA_SPEAKER_PORT: Int = 49201
+    const val MEDIA_UPSTREAM_PORT: Int = 49202
+
+    /** Android NsdManager expects the service type without trailing `.local.`. */
+    const val MDNS_SERVICE_TYPE: String = "_nectada._tcp."
+
+    const val PROTOCOL_VERSION: Int = 1
+    const val MAGIC_0: Byte = 'N'.code.toByte()
+    const val MAGIC_1: Byte = 'A'.code.toByte()
+    const val MEDIA_HEADER_LEN: Int = 16
+    const val VIDEO_FRAG_HEADER_LEN: Int = 4
+
+    const val AUDIO_SAMPLE_RATE: Int = 48_000
+    const val AUDIO_FRAME_SAMPLES: Int = 192
+    const val MAX_UDP_VIDEO_PAYLOAD: Int = 1350
+
+    /**
+     * Over USB TCP the framing prefix is an unsigned 16-bit LE length (max 65535 B).
+     * Frames <= 65000 B travel in a single VideoFragHeader (0/1); larger IDR frames split cleanly.
+     */
+    const val MAX_TCP_SINGLE_VIDEO_PAYLOAD: Int = 65_000
+    const val MAX_TCP_SPLIT_VIDEO_PAYLOAD: Int = 32_768
+    const val MAX_CONTROL_FRAME_BYTES: Int = 1_048_576
+    const val DSCP_EF_TOS: Int = 0xB8
+
+    object Flags {
+        const val END_OR_KEYFRAME: Int = 1 shl 0
+        const val PCM_24BIT: Int = 1 shl 1
+        const val VIDEO_HEVC: Int = 1 shl 2
+        const val STEREO: Int = 1 shl 3
+    }
+
+    enum class StreamId(val value: Int) {
+        SPEAKER_PCM(1),
+        MIC_PCM(2),
+        VIDEO_CHUNK(3),
+        PING(4),
+        PONG(5);
+
+        companion object {
+            fun fromByte(b: Byte): StreamId? {
+                val id = b.toInt() and 0xFF
+                return entries.firstOrNull { it.value == id }
+            }
+        }
+    }
+
+    data class MediaHeader(
+        val streamId: StreamId,
+        val flags: Int,
+        val seq: Long,
+        val timestampUs: Long
+    ) {
+        fun encodeInto(dst: ByteArray, offset: Int = 0) {
+            require(dst.size - offset >= MEDIA_HEADER_LEN) {
+                "buffer too small for MediaHeader"
+            }
+            dst[offset] = MAGIC_0
+            dst[offset + 1] = MAGIC_1
+            dst[offset + 2] = streamId.value.toByte()
+            dst[offset + 3] = (flags and 0xFF).toByte()
+            putU32Le(dst, offset + 4, seq)
+            putU64Le(dst, offset + 8, timestampUs)
+        }
+
+        fun toBytes(): ByteArray {
+            val buf = ByteArray(MEDIA_HEADER_LEN)
+            encodeInto(buf, 0)
+            return buf
+        }
+
+        companion object {
+            fun decode(src: ByteArray, offset: Int = 0, length: Int = src.size - offset): MediaHeader? {
+                if (length < MEDIA_HEADER_LEN || offset < 0 || offset + MEDIA_HEADER_LEN > src.size) {
+                    return null
+                }
+                if (src[offset] != MAGIC_0 || src[offset + 1] != MAGIC_1) {
+                    return null
+                }
+                val streamId = StreamId.fromByte(src[offset + 2]) ?: return null
+                val flags = src[offset + 3].toInt() and 0xFF
+                val seq = getU32Le(src, offset + 4)
+                val timestampUs = getU64Le(src, offset + 8)
+                return MediaHeader(streamId, flags, seq, timestampUs)
+            }
+        }
+    }
+
+    data class VideoFragHeader(
+        val frameId: Int,
+        val fragIdx: Int,
+        val fragCount: Int
+    ) {
+        fun encodeInto(dst: ByteArray, offset: Int = 0) {
+            require(dst.size - offset >= VIDEO_FRAG_HEADER_LEN) {
+                "buffer too small for VideoFragHeader"
+            }
+            putU16Le(dst, offset, frameId and 0xFFFF)
+            dst[offset + 2] = (fragIdx and 0xFF).toByte()
+            dst[offset + 3] = (fragCount and 0xFF).toByte()
+        }
+
+        fun toBytes(): ByteArray {
+            val buf = ByteArray(VIDEO_FRAG_HEADER_LEN)
+            encodeInto(buf, 0)
+            return buf
+        }
+
+        companion object {
+            fun decode(src: ByteArray, offset: Int = 0, length: Int = src.size - offset): VideoFragHeader? {
+                if (length < VIDEO_FRAG_HEADER_LEN || offset < 0 || offset + VIDEO_FRAG_HEADER_LEN > src.size) {
+                    return null
+                }
+                val frameId = getU16Le(src, offset)
+                val fragIdx = src[offset + 2].toInt() and 0xFF
+                val fragCount = src[offset + 3].toInt() and 0xFF
+                if (fragCount == 0 || fragIdx >= fragCount) {
+                    return null
+                }
+                return VideoFragHeader(frameId, fragIdx, fragCount)
+            }
+        }
+    }
+
+    class SeqCounter(initial: Long = 0L) {
+        private var current: Long = initial and 0xFFFF_FFFFL
+        fun next(): Long {
+            val v = current
+            current = (current + 1L) and 0xFFFF_FFFFL
+            return v
+        }
+    }
+
+    /**
+     * Fragments an Annex-B video access unit into wire packets (`MediaHeader + VideoFragHeader + payload`).
+     * Returns empty list if the frame would exceed the 255-fragment protocol limit.
+     */
+    fun fragmentVideoFrame(
+        frameId: Int,
+        seqCounter: SeqCounter,
+        timestampUs: Long,
+        isKeyframe: Boolean,
+        isHevc: Boolean,
+        annexB: ByteArray,
+        maxChunk: Int
+    ): List<ByteArray> {
+        if (annexB.isEmpty()) return emptyList()
+        val chunkSize = maxChunk.coerceAtLeast(128)
+        val totalChunks = ((annexB.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+        if (totalChunks > 255) {
+            return emptyList()
+        }
+
+        var headerFlags = 0
+        if (isKeyframe) headerFlags = headerFlags or Flags.END_OR_KEYFRAME
+        if (isHevc) headerFlags = headerFlags or Flags.VIDEO_HEVC
+
+        val out = ArrayList<ByteArray>(totalChunks)
+        for (idx in 0 until totalChunks) {
+            val start = idx * chunkSize
+            val end = minOf(start + chunkSize, annexB.size)
+            val sliceLen = end - start
+            val pkt = ByteArray(MEDIA_HEADER_LEN + VIDEO_FRAG_HEADER_LEN + sliceLen)
+
+            MediaHeader(
+                streamId = StreamId.VIDEO_CHUNK,
+                flags = headerFlags,
+                seq = seqCounter.next(),
+                timestampUs = timestampUs
+            ).encodeInto(pkt, 0)
+
+            VideoFragHeader(
+                frameId = frameId and 0xFFFF,
+                fragIdx = idx,
+                fragCount = totalChunks
+            ).encodeInto(pkt, MEDIA_HEADER_LEN)
+
+            System.arraycopy(annexB, start, pkt, MEDIA_HEADER_LEN + VIDEO_FRAG_HEADER_LEN, sliceLen)
+            out.add(pkt)
+        }
+        return out
+    }
+
+    val controlJson: Json = Json {
+        classDiscriminator = "type"
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+    }
+
+    fun encodeControlFrame(msg: ControlMessage): ByteArray {
+        val payload = controlJson.encodeToString(ControlMessage.serializer(), msg)
+            .encodeToByteArray()
+        val out = ByteArray(4 + payload.size)
+        putU32Le(out, 0, payload.size.toLong())
+        System.arraycopy(payload, 0, out, 4, payload.size)
+        return out
+    }
+
+    fun decodeControlPayload(utf8Bytes: ByteArray): ControlMessage {
+        return controlJson.decodeFromString(
+            ControlMessage.serializer(),
+            utf8Bytes.decodeToString()
+        )
+    }
+
+    @Throws(IOException::class)
+    fun writeControlFrame(out: OutputStream, msg: ControlMessage) {
+        val frame = encodeControlFrame(msg)
+        out.write(frame)
+        out.flush()
+    }
+
+    @Throws(IOException::class)
+    fun readControlFrame(input: InputStream): ControlMessage? {
+        val lenBuf = ByteArray(4)
+        if (!readFullyOrEof(input, lenBuf, 0, 4)) return null
+        val len = getU32Le(lenBuf, 0)
+        if (len <= 0L || len > MAX_CONTROL_FRAME_BYTES) {
+            throw IOException("Invalid control frame length: $len")
+        }
+        val body = ByteArray(len.toInt())
+        if (!readFullyOrEof(input, body, 0, body.size)) {
+            throw EOFException("Truncated control frame body")
+        }
+        return decodeControlPayload(body)
+    }
+
+    @Throws(IOException::class)
+    fun writeTcpMediaPacket(out: OutputStream, packet: ByteArray) {
+        require(packet.size in 1..65_535) {
+            "TCP media packet size out of u16 bounds: ${packet.size}"
+        }
+        val prefix = ByteArray(2)
+        putU16Le(prefix, 0, packet.size)
+        out.write(prefix)
+        out.write(packet)
+        out.flush()
+    }
+
+    @Throws(IOException::class)
+    fun readTcpMediaPacket(input: InputStream, scratch: ByteArray): Int {
+        val lenBuf = ByteArray(2)
+        if (!readFullyOrEof(input, lenBuf, 0, 2)) return -1
+        val len = getU16Le(lenBuf, 0)
+        if (len <= 0) return 0
+        if (len > scratch.size) {
+            // Drain oversized packet cleanly rather than stalling stream framing.
+            var remaining = len
+            while (remaining > 0) {
+                val n = input.read(scratch, 0, minOf(remaining, scratch.size))
+                if (n < 0) return -1
+                remaining -= n
+            }
+            return 0
+        }
+        if (!readFullyOrEof(input, scratch, 0, len)) return -1
+        return len
+    }
+
+    @Throws(IOException::class)
+    fun readFullyOrEof(input: InputStream, dst: ByteArray, offset: Int, length: Int): Boolean {
+        var readTotal = 0
+        while (readTotal < length) {
+            val n = input.read(dst, offset + readTotal, length - readTotal)
+            if (n < 0) {
+                if (readTotal == 0) return false
+                throw EOFException("Unexpected EOF after $readTotal / $length bytes")
+            }
+            readTotal += n
+        }
+        return true
+    }
+
+    fun putU16Le(dst: ByteArray, offset: Int, value: Int) {
+        dst[offset] = (value and 0xFF).toByte()
+        dst[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+
+    fun getU16Le(src: ByteArray, offset: Int): Int {
+        return (src[offset].toInt() and 0xFF) or
+            ((src[offset + 1].toInt() and 0xFF) shl 8)
+    }
+
+    fun putU32Le(dst: ByteArray, offset: Int, value: Long) {
+        dst[offset] = (value and 0xFFL).toByte()
+        dst[offset + 1] = ((value ushr 8) and 0xFFL).toByte()
+        dst[offset + 2] = ((value ushr 16) and 0xFFL).toByte()
+        dst[offset + 3] = ((value ushr 24) and 0xFFL).toByte()
+    }
+
+    fun getU32Le(src: ByteArray, offset: Int): Long {
+        return (src[offset].toLong() and 0xFFL) or
+            ((src[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((src[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((src[offset + 3].toLong() and 0xFFL) shl 24)
+    }
+
+    fun putU64Le(dst: ByteArray, offset: Int, value: Long) {
+        dst[offset] = (value and 0xFFL).toByte()
+        dst[offset + 1] = ((value ushr 8) and 0xFFL).toByte()
+        dst[offset + 2] = ((value ushr 16) and 0xFFL).toByte()
+        dst[offset + 3] = ((value ushr 24) and 0xFFL).toByte()
+        dst[offset + 4] = ((value ushr 32) and 0xFFL).toByte()
+        dst[offset + 5] = ((value ushr 40) and 0xFFL).toByte()
+        dst[offset + 6] = ((value ushr 48) and 0xFFL).toByte()
+        dst[offset + 7] = ((value ushr 56) and 0xFFL).toByte()
+    }
+
+    fun getU64Le(src: ByteArray, offset: Int): Long {
+        return (src[offset].toLong() and 0xFFL) or
+            ((src[offset + 1].toLong() and 0xFFL) shl 8) or
+            ((src[offset + 2].toLong() and 0xFFL) shl 16) or
+            ((src[offset + 3].toLong() and 0xFFL) shl 24) or
+            ((src[offset + 4].toLong() and 0xFFL) shl 32) or
+            ((src[offset + 5].toLong() and 0xFFL) shl 40) or
+            ((src[offset + 6].toLong() and 0xFFL) shl 48) or
+            ((src[offset + 7].toLong() and 0xFFL) shl 56)
+    }
+}
+
+@Serializable
+enum class LatencyMode {
+    @SerialName("ultra_game")
+    ULTRA_GAME,
+
+    @SerialName("balanced")
+    BALANCED,
+
+    @SerialName("stable")
+    STABLE;
+
+    fun targetBufferMs(isUsb: Boolean): Float = when (this) {
+        ULTRA_GAME -> if (isUsb) 12.0f else 18.0f
+        BALANCED -> if (isUsb) 18.0f else 26.0f
+        STABLE -> if (isUsb) 28.0f else 40.0f
+    }
+}
+
+@Serializable
+enum class VideoPreset {
+    @SerialName("high")
+    HIGH,
+
+    @SerialName("balanced")
+    BALANCED,
+
+    @SerialName("lite")
+    LITE;
+
+    val bitrateBps: Int
+        get() = when (this) {
+            HIGH -> 22_000_000
+            BALANCED -> 12_000_000
+            LITE -> 6_000_000
+        }
+
+    val label: String
+        get() = when (this) {
+            HIGH -> "22M"
+            BALANCED -> "12M"
+            LITE -> "6M"
+        }
+}
+
+@Serializable
+enum class VideoCodec {
+    @SerialName("h264")
+    H264,
+
+    @SerialName("hevc")
+    HEVC;
+
+    val mimeType: String
+        get() = when (this) {
+            H264 -> "video/avc"
+            HEVC -> "video/hevc"
+        }
+}
+
+@Serializable
+enum class CameraLens {
+    @SerialName("back_main")
+    BACK_MAIN,
+
+    @SerialName("back_ultrawide")
+    BACK_ULTRAWIDE,
+
+    @SerialName("front")
+    FRONT
+}
+
+@Serializable
+sealed interface ControlMessage {
+    @Serializable
+    @SerialName("hello")
+    data class Hello(
+        @SerialName("protocol_version") val protocolVersion: Int,
+        @SerialName("device_name") val deviceName: String,
+        @SerialName("android_api") val androidApi: Long,
+        @SerialName("native_sample_rate") val nativeSampleRate: Long,
+        @SerialName("native_burst_frames") val nativeBurstFrames: Long
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("welcome")
+    data class Welcome(
+        @SerialName("protocol_version") val protocolVersion: Int,
+        @SerialName("host_name") val hostName: String,
+        @SerialName("speaker_udp_port") val speakerUdpPort: Int,
+        @SerialName("upstream_udp_port") val upstreamUdpPort: Int
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("configure_audio")
+    data class ConfigureAudio(
+        @SerialName("speaker_enabled") val speakerEnabled: Boolean,
+        @SerialName("mic_enabled") val micEnabled: Boolean,
+        @SerialName("pcm_24bit") val pcm24Bit: Boolean,
+        @SerialName("latency_mode") val latencyMode: LatencyMode,
+        @SerialName("speaker_gain") val speakerGain: Float,
+        @SerialName("mic_gain") val micGain: Float
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("configure_camera")
+    data class ConfigureCamera(
+        @SerialName("enabled") val enabled: Boolean,
+        @SerialName("width") val width: Long,
+        @SerialName("height") val height: Long,
+        @SerialName("fps") val fps: Long,
+        @SerialName("preset") val preset: VideoPreset,
+        @SerialName("codec") val codec: VideoCodec,
+        @SerialName("lens") val lens: CameraLens,
+        @SerialName("torch") val torch: Boolean,
+        @SerialName("lock_ae_af") val lockAeAf: Boolean
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("request_keyframe")
+    data object RequestKeyframe : ControlMessage
+
+    @Serializable
+    @SerialName("set_oled_blackout")
+    data class SetOledBlackout(
+        @SerialName("enabled") val enabled: Boolean
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("latency_impulse")
+    data class LatencyImpulse(
+        @SerialName("probe_id") val probeId: Long
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("phone_telemetry")
+    data class PhoneTelemetry(
+        @SerialName("buffer_fill_ms") val bufferFillMs: Float,
+        @SerialName("underruns") val underruns: Long,
+        @SerialName("overruns") val overruns: Long,
+        @SerialName("battery_pct") val batteryPct: Int,
+        @SerialName("temp_c") val tempC: Float,
+        @SerialName("oled_blackout") val oledBlackout: Boolean
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("heartbeat")
+    data class Heartbeat(
+        @SerialName("timestamp_us") val timestampUs: Long
+    ) : ControlMessage
+}

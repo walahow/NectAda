@@ -1,0 +1,291 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --color-hyde-dark: #09090b;
+  --color-hyde-primary: #18181b;
+  --color-hyde-light: #d4d4d8;
+  --color-hyde-emerald: #2eb846;
+  --color-surface: #ffffff;
+  --color-canvas: #f5f5f7;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    height: 100%;
+  }
+
+  body {
+    background-color: #f5f5f7;
+    color: #18181b;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overscroll-behavior-y: none;
+  }
+
+  :where(a:any-link, button, select, input, [tabindex]):focus-visible {
+    outline: 2px solid #18181b;
+    outline-offset: 2px;
+  }
+}
+
+/* Native <dialog> modal scroll containment and backdrop styling */
+dialog.hyde-dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: 1px solid #d4d4d8;
+  background: #ffffff;
+  color: #18181b;
+  box-shadow: 10px 10px 0px 0px rgba(24, 24, 27, 0.22);
+}
+
+dialog.hyde-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(9, 9, 11, 0.58);
+  backdrop-filter: blur(2px);
+}
+
+/* Subtle custom scrollbars */
+.scrollbar-hide::-webkit-scrollbar {
+  display: none;
+}
+.scrollbar-hide {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* HYDE Interactive Grid Trail */
+@keyframes trail-elegant {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  18% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  40% {
+    opacity: 0.9;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.04);
+  }
+}
+
+/* HYDE Terminal Cursor Blink */
+@keyframes terminal-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0;
+  }
+}
+
+.animate-terminal-blink {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: terminal-blink 1s step-end infinite;
+  }
+}
+
+/* HYDE Camera Viewfinder Scan Bar */
+@keyframes scan-line {
+  0% {
+    transform: translateY(0%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.72;
+  }
+  88% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: translateY(2200%);
+    opacity: 0;
+  }
+}
+
+.animate-scan-line {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: scan-line 2.8s ease-in-out infinite;
+  }
+}
+
+/* HYDE Bayer Dither Patterns */
+.bayer-dither {
+  background-image: url("data:image/svg+xml,%3Csvg width='4' height='4' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M0 0h2v2H0zM2 2h2v2H2z' fill='%2371717a' fill-opacity='0.22' fill-rule='evenodd'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+}
+
+.bayer-dither-fade {
+  background-image: url("data:image/svg+xml,%3Csvg width='4' height='4' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M0 0h2v2H0zM2 2h2v2H2z' fill='%2371717a' fill-opacity='0.22' fill-rule='evenodd'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  -webkit-mask-image: linear-gradient(to top left, black 0%, rgba(0, 0, 0, 0.45) 55%, transparent 95%);
+  mask-image: linear-gradient(to top left, black 0%, rgba(0, 0, 0, 0.45) 55%, transparent 95%);
+}
+
+.bayer-dither-light {
+  background-image: url("data:image/svg+xml,%3Csvg width='4' height='4' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M0 0h2v2H0zM2 2h2v2H2z' fill='%23ffffff' fill-opacity='0.16' fill-rule='evenodd'/%3E%3C/svg%3E");
+  background-repeat: repeat;
+  -webkit-mask-image: linear-gradient(to top left, black 0%, rgba(0, 0, 0, 0.4) 55%, transparent 95%);
+  mask-image: linear-gradient(to top left, black 0%, rgba(0, 0, 0, 0.4) 55%, transparent 95%);
+}
+
+/* Diamond Link Pulse & Click Beat */
+@keyframes diamond-explode {
+  0% {
+    transform: scale(1);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
+.animate-diamond-explode {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: diamond-explode 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+}
+
+@keyframes diamond-beat {
+  0% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  48% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.35);
+    opacity: 0;
+  }
+}
+
+.animate-diamond-beat {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: diamond-beat 1.35s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  }
+}
+
+/* Clean square-thumb monochrome range slider matching HYDE + modern-web-guidance */
+input[type="range"].hyde-slider {
+  --slider-track-size: 2px;
+  --slider-thumb-size: 16px;
+  --slider-track-color: #d4d4d8;
+  --slider-fill-color: #18181b;
+  --slider-thumb-color: #18181b;
+  --attr-min: 0;
+  --attr-max: 100;
+  --control-value: 100;
+  --slider-progress: calc(
+    progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%
+  );
+
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: 100%;
+  block-size: 24px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+@supports not (opacity: progress(1, 0, 100)) {
+  input[type="range"].hyde-slider {
+    --slider-progress: calc(
+      (var(--control-value) - var(--attr-min)) /
+      (var(--attr-max) - var(--attr-min)) * 100%
+    );
+  }
+}
+
+input[type="range"].hyde-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: 0;
+  background: linear-gradient(
+    to right,
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+input[type="range"].hyde-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border-radius: 0;
+  background: var(--slider-thumb-color);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 0 1px #18181b;
+  cursor: pointer;
+}
+
+input[type="range"].hyde-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: 0;
+  background: var(--slider-track-color);
+}
+
+input[type="range"].hyde-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: 0;
+  background: var(--slider-fill-color);
+}
+
+input[type="range"].hyde-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border-radius: 0;
+  background: var(--slider-thumb-color);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 0 1px #18181b;
+  cursor: pointer;
+}
+
+input[type="range"].hyde-slider:focus-visible {
+  outline: 2px solid #18181b;
+  outline-offset: 4px;
+}
+
+input[type="range"].hyde-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}

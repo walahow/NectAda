@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nectada-proto",
+    "crates/nectada-core",
+    "crates/nectada-vcam",
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+bytes = "1"
+socket2 = { version = "0.5", features = ["all"] }
+parking_lot = "0.12"
+nectada-proto = { path = "crates/nectada-proto" }
+nectada-core = { path = "crates/nectada-core" }

@@ -1,0 +1,569 @@
+package com.nectada.ui
+
+import android.os.Build
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.nectada.BuildConfig
+import com.nectada.service.LinkStatus
+import com.nectada.service.LinkUiState
+import com.nectada.service.PermissionSnapshot
+import java.util.Locale
+
+@Composable
+fun MainScreen(
+    state: LinkUiState,
+    permissions: PermissionSnapshot,
+    onToggleService: () -> Unit,
+    onEnterBlackout: () -> Unit,
+    onRequestMicPermission: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    onRequestNotificationPermission: () -> Unit
+) {
+    val statusColor = when (state.status) {
+        LinkStatus.USB_LINK, LinkStatus.WIFI_LINK -> NectAdaColors.EmeraldLive
+        LinkStatus.LISTENING -> NectAdaColors.AmberWarn
+        LinkStatus.ERROR -> NectAdaColors.RedAlert
+        LinkStatus.IDLE -> NectAdaColors.InkMuted
+    }
+    val statusBg = when (state.status) {
+        LinkStatus.USB_LINK, LinkStatus.WIFI_LINK -> NectAdaColors.EmeraldTint
+        LinkStatus.LISTENING -> NectAdaColors.AmberTint
+        LinkStatus.ERROR -> NectAdaColors.RedTint
+        LinkStatus.IDLE -> NectAdaColors.SurfaceSubtle
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        DraftingGridBackdrop()
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Header bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "NECTADA",
+                        fontFamily = FontFamily.SansSerif,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 22.sp,
+                        letterSpacing = 2.4.sp,
+                        color = NectAdaColors.InkPrimary
+                    )
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME} · ANDROID API ${Build.VERSION.SDK_INT}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.0.sp,
+                        color = NectAdaColors.InkMuted
+                    )
+                }
+
+                // Live status badge
+                Row(
+                    modifier = Modifier
+                        .background(statusBg)
+                        .border(1.dp, if (state.isLinked) NectAdaColors.EmeraldBorder else NectAdaColors.BorderHairline)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LiveDiamond(
+                        color = statusColor,
+                        pulse = state.isLinked || state.status == LinkStatus.LISTENING
+                    )
+                    Text(
+                        text = state.status.label,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        letterSpacing = 0.8.sp,
+                        color = if (state.isLinked) NectAdaColors.InkPrimary else statusColor
+                    )
+                }
+            }
+
+            // Endpoint & Transport card
+            DraftingFrame(
+                modifier = Modifier.fillMaxWidth(),
+                cropMarkColor = if (state.isLinked) NectAdaColors.EmeraldLive else NectAdaColors.InkPrimary
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(NectAdaColors.SurfaceSubtle)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "ENDPOINT / CONTROL TCP",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            letterSpacing = 1.0.sp,
+                            color = NectAdaColors.InkSecondary
+                        )
+                        Text(
+                            text = if (state.mdnsActive) "mDNS LIVE" else "mDNS IDLE",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            letterSpacing = 0.8.sp,
+                            color = if (state.mdnsActive) NectAdaColors.EmeraldLive else NectAdaColors.InkMuted
+                        )
+                    }
+                    HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "${state.localIp}:${state.controlPort}",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 20.sp,
+                            letterSpacing = 0.4.sp,
+                            color = NectAdaColors.InkPrimary
+                        )
+                        Text(
+                            text = state.statusDetail,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            color = NectAdaColors.InkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            MetaPair("HOST", state.hostName ?: "AWAITING PC")
+                            MetaPair("ENGINE", state.speakerModeLabel)
+                        }
+                    }
+                }
+            }
+
+            // Active streams strip
+            DraftingFrame(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "ACTIVE STREAMS",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(NectAdaColors.SurfaceSubtle)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.0.sp,
+                        color = NectAdaColors.InkSecondary
+                    )
+                    HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        StreamTile(
+                            title = "SPEAKER",
+                            subtitle = "48K PCM",
+                            active = state.speakerEnabled,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(64.dp)
+                                .background(NectAdaColors.BorderHairline)
+                        )
+                        StreamTile(
+                            title = "MIC",
+                            subtitle = if (permissions.micGranted) "RAW IN" else "NO PERM",
+                            active = state.micEnabled,
+                            warning = !permissions.micGranted,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(64.dp)
+                                .background(NectAdaColors.BorderHairline)
+                        )
+                        StreamTile(
+                            title = "CAM",
+                            subtitle = if (permissions.cameraGranted) state.cameraLabel else "NO PERM",
+                            active = state.cameraEnabled,
+                            warning = !permissions.cameraGranted,
+                            modifier = Modifier.weight(1.2f)
+                        )
+                    }
+                }
+            }
+
+            // Telemetry 2x2 HUD
+            DraftingFrame(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "TELEMETRY · 500 MS",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(NectAdaColors.SurfaceSubtle)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        letterSpacing = 1.0.sp,
+                        color = NectAdaColors.InkSecondary
+                    )
+                    HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        TelemetryCell(
+                            label = "BUFFER FILL",
+                            value = String.format(Locale.US, "%.1f ms", state.bufferFillMs),
+                            sub = String.format(Locale.US, "TARGET %.0f ms", state.targetBufferMs),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(74.dp)
+                                .background(NectAdaColors.BorderHairline)
+                        )
+                        TelemetryCell(
+                            label = "UNDERRUNS",
+                            value = state.underruns.toString(),
+                            sub = "OVERRUNS ${state.overruns}",
+                            valueColor = if (state.underruns > 0L) NectAdaColors.AmberWarn else NectAdaColors.InkPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        TelemetryCell(
+                            label = "BATTERY",
+                            value = "${state.batteryPct}%",
+                            sub = if (state.batteryPct < 20) "LOW CHARGE" else "NOMINAL",
+                            valueColor = if (state.batteryPct < 20) NectAdaColors.RedAlert else NectAdaColors.InkPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(74.dp)
+                                .background(NectAdaColors.BorderHairline)
+                        )
+                        TelemetryCell(
+                            label = "TEMP",
+                            value = String.format(Locale.US, "%.1f °C", state.tempC),
+                            sub = if (state.tempC >= 42f) "WARM" else "COOL",
+                            valueColor = if (state.tempC >= 42f) NectAdaColors.AmberWarn else NectAdaColors.InkPrimary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+
+            // Primary controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onToggleService,
+                    shape = RectangleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (state.serviceRunning) NectAdaColors.RedAlert else NectAdaColors.InkPrimary,
+                        contentColor = NectAdaColors.SurfaceWhite
+                    ),
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .height(48.dp)
+                ) {
+                    Text(
+                        text = if (state.serviceRunning) "STOP SERVICE" else "START SERVICE",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        letterSpacing = 1.0.sp
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onEnterBlackout,
+                    shape = RectangleShape,
+                    border = BorderStroke(1.dp, NectAdaColors.InkPrimary),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = NectAdaColors.SurfaceWhite,
+                        contentColor = NectAdaColors.InkPrimary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                ) {
+                    Text(
+                        text = "OLED BLACKOUT",
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 11.sp,
+                        letterSpacing = 0.7.sp
+                    )
+                }
+            }
+
+            // Runtime permission prompts
+            val missingAny = !permissions.micGranted ||
+                !permissions.cameraGranted ||
+                (permissions.notificationsRequired && !permissions.notificationsGranted)
+            if (missingAny) {
+                DraftingFrame(
+                    modifier = Modifier.fillMaxWidth(),
+                    cropMarkColor = NectAdaColors.AmberWarn
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "RUNTIME PERMISSIONS",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(NectAdaColors.AmberTint)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            letterSpacing = 1.0.sp,
+                            color = NectAdaColors.InkPrimary
+                        )
+                        HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+
+                        if (!permissions.micGranted) {
+                            PermissionRow(
+                                label = "MICROPHONE",
+                                detail = "48 kHz UNPROCESSED capture",
+                                onGrant = onRequestMicPermission
+                            )
+                        }
+                        if (!permissions.cameraGranted) {
+                            if (!permissions.micGranted) {
+                                HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+                            }
+                            PermissionRow(
+                                label = "CAMERA",
+                                detail = "1080p30 zero-copy MediaCodec",
+                                onGrant = onRequestCameraPermission
+                            )
+                        }
+                        if (permissions.notificationsRequired && !permissions.notificationsGranted) {
+                            if (!permissions.micGranted || !permissions.cameraGranted) {
+                                HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+                            }
+                            PermissionRow(
+                                label = "NOTIFICATIONS",
+                                detail = "Android 13+ foreground status",
+                                onGrant = onRequestNotificationPermission
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Capabilities footer
+            val wifiLl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "ON" else "HIGH_PERF"
+            val keyLl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "ON" else "STD"
+            val fgs34 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) "TYPED" else "COMPAT"
+            Text(
+                text = "WIFI-LL:$wifiLl · KEY-LL:$keyLl · FGS:$fgs34 · USB :49201 · UDP :49201/49202",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                letterSpacing = 0.5.sp,
+                color = NectAdaColors.InkMuted,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun MetaPair(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            letterSpacing = 0.8.sp,
+            color = NectAdaColors.InkMuted
+        )
+        Text(
+            text = value,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 11.sp,
+            color = NectAdaColors.InkPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun StreamTile(
+    title: String,
+    subtitle: String,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    warning: Boolean = false
+) {
+    val dotColor = when {
+        active -> NectAdaColors.EmeraldLive
+        warning -> NectAdaColors.AmberWarn
+        else -> NectAdaColors.BorderHairline
+    }
+    Column(
+        modifier = modifier
+            .height(64.dp)
+            .padding(horizontal = 10.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            LiveDiamond(color = dotColor, pulse = active, size = 7.dp)
+            Text(
+                text = title,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+                letterSpacing = 0.6.sp,
+                color = NectAdaColors.InkPrimary
+            )
+        }
+        Text(
+            text = subtitle,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            color = if (warning) NectAdaColors.AmberWarn else NectAdaColors.InkSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun TelemetryCell(
+    label: String,
+    value: String,
+    sub: String,
+    modifier: Modifier = Modifier,
+    valueColor: Color = NectAdaColors.InkPrimary
+) {
+    Column(
+        modifier = modifier
+            .height(74.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.sp,
+            letterSpacing = 0.8.sp,
+            color = NectAdaColors.InkMuted
+        )
+        Text(
+            text = value,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 18.sp,
+            color = valueColor
+        )
+        Text(
+            text = sub,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            letterSpacing = 0.5.sp,
+            color = NectAdaColors.InkSecondary
+        )
+    }
+}
+
+@Composable
+private fun PermissionRow(
+    label: String,
+    detail: String,
+    onGrant: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp), modifier = Modifier.weight(1f)) {
+            Text(
+                text = label,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+                color = NectAdaColors.InkPrimary
+            )
+            Text(
+                text = detail,
+                fontFamily = FontFamily.SansSerif,
+                fontSize = 11.sp,
+                color = NectAdaColors.InkSecondary
+            )
+        }
+        Box(
+            modifier = Modifier
+                .background(NectAdaColors.InkPrimary)
+                .clickable(onClick = onGrant)
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = "GRANT",
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                letterSpacing = 0.8.sp,
+                color = NectAdaColors.SurfaceWhite
+            )
+        }
+    }
+}

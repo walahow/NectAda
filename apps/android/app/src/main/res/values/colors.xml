@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="app_canvas">#F5F5F7</color>
+    <color name="ink_primary">#18181B</color>
+    <color name="emerald_live">#2EB846</color>
+    <color name="oled_black">#000000</color>
+</resources>
