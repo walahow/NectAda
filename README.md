@@ -183,4 +183,5 @@ The codebase keeps clean trait boundaries for future consumer packaging:
 - **Packaging:** Bundle `nectada-desktop.exe` + `nectada_vcam.dll` registration inside a Tauri NSIS/MSI installer and sign release Android APKs.
 #   N e c t A d a  
  #   N e c t A d a  
+ #   N e c t A d a  
  
