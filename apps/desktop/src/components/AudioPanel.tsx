@@ -1,7 +1,9 @@
-import { useId } from 'react';
+import { memo, useEffect, useId, useState } from 'react';
 import { AlertTriangle, Headphones, Info, Mic, Play } from 'lucide-react';
+import { subscribeAudioLevels } from '../lib/tauriApi';
 import type {
   AudioDeviceInfo,
+  AudioLevelSnapshot,
   LatencyMode,
   MicConfigState,
   SpeakerConfigState,
@@ -29,7 +31,30 @@ const LATENCY_MODES: { value: LatencyMode; label: string; hint: string }[] = [
   { value: 'stable', label: 'STABLE', hint: '28 ms USB · 40 ms Wi-Fi' },
 ];
 
-export function AudioPanel({
+function useAudioLevels(): AudioLevelSnapshot | null {
+  const [levels, setLevels] = useState<AudioLevelSnapshot | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    let unlisten: (() => void) | undefined;
+
+    subscribeAudioLevels((snap) => {
+      if (mounted) setLevels(snap);
+    }).then((fn) => {
+      if (mounted) unlisten = fn;
+      else fn();
+    });
+
+    return () => {
+      mounted = false;
+      unlisten?.();
+    };
+  }, []);
+
+  return levels;
+}
+
+export const AudioPanel = memo(function AudioPanel({
   telemetry,
   playbackDevices,
   vbcableSinks,
@@ -39,10 +64,31 @@ export function AudioPanel({
   onMicChange,
   onRunMicTest,
 }: AudioPanelProps) {
+  const audioLevels = useAudioLevels();
   const spkDeviceSelectId = useId();
   const micSinkSelectId = useId();
   const hasVbCable = vbcableSinks.length > 0;
   const bothActiveNoGuard = speaker.enabled && mic.enabled && !mic.echoGuard;
+
+  const speakerActive = telemetry.connected && telemetry.speaker_active;
+  const speakerPeakL = speakerActive
+    ? audioLevels && audioLevels.connected && audioLevels.speaker_active
+      ? audioLevels.speaker_peak_l
+      : telemetry.speaker_peak_l
+    : 0;
+  const speakerPeakR = speakerActive
+    ? audioLevels && audioLevels.connected && audioLevels.speaker_active
+      ? audioLevels.speaker_peak_r
+      : telemetry.speaker_peak_r
+    : 0;
+
+  const micActive =
+    telemetry.connected && (telemetry.mic_active || telemetry.mic_test_state === 'recording');
+  const micPeak = micActive
+    ? audioLevels && audioLevels.connected && audioLevels.mic_active
+      ? audioLevels.mic_peak
+      : telemetry.mic_peak
+    : 0;
 
   return (
     <div className="space-y-4">
@@ -78,37 +124,12 @@ export function AudioPanel({
 
           {/* Windows Output Endpoint Selector */}
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label
-                htmlFor={spkDeviceSelectId}
-                className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500"
-              >
-                WASAPI Loopback Source
-              </label>
-              <button
-                type="button"
-                aria-pressed={speaker.syncWindowsVolume}
-                onClick={() =>
-                  onSpeakerChange({
-                    ...speaker,
-                    syncWindowsVolume: !speaker.syncWindowsVolume,
-                  })
-                }
-                title="Follow Windows taskbar volume slider and mute state"
-                className={`inline-flex items-center gap-1.5 border px-2 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
-                  speaker.syncWindowsVolume
-                    ? 'border-[#2eb846] bg-[#2eb846]/10 text-[#0a4a1c]'
-                    : 'border-zinc-300 bg-zinc-50 text-zinc-500 hover:bg-white'
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 ${
-                    speaker.syncWindowsVolume ? 'bg-[#2eb846]' : 'bg-zinc-400'
-                  }`}
-                />
-                SYNC PC VOL
-              </button>
-            </div>
+            <label
+              htmlFor={spkDeviceSelectId}
+              className="block font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500"
+            >
+              WASAPI Loopback Source
+            </label>
             <select
               id={spkDeviceSelectId}
               value={speaker.deviceId ?? ''}
@@ -207,6 +228,41 @@ export function AudioPanel({
 
             <HydeSlider
               label="Speaker Gain"
+              labelAction={
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={speaker.syncWindowsVolume}
+                  onClick={() =>
+                    onSpeakerChange({
+                      ...speaker,
+                      syncWindowsVolume: !speaker.syncWindowsVolume,
+                    })
+                  }
+                  title="Follow Windows taskbar volume slider and mute state"
+                  className={`inline-flex items-center gap-1.5 border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
+                    speaker.syncWindowsVolume
+                      ? 'border-[#2eb846] bg-[#2eb846]/10 text-[#0a4a1c] hover:bg-[#2eb846]/20'
+                      : 'border-zinc-300 bg-zinc-50 text-zinc-500 hover:border-zinc-500 hover:bg-white hover:text-zinc-800'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-flex h-2.5 w-4 items-center border transition-colors ${
+                      speaker.syncWindowsVolume
+                        ? 'border-[#2eb846] bg-[#2eb846]'
+                        : 'border-zinc-400 bg-zinc-200'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-1.5 w-1.5 bg-white transition-transform ${
+                        speaker.syncWindowsVolume ? 'translate-x-2' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </span>
+                  SYNC PC VOL
+                </button>
+              }
               value={Math.round(speaker.gain * 100)}
               min={0}
               max={200}
@@ -219,16 +275,8 @@ export function AudioPanel({
 
           {/* Stereo L/R VU Meters */}
           <div className="space-y-1.5 pt-1 border-t border-zinc-100">
-            <VuMeter
-              label="L"
-              level={telemetry.speaker_peak_l}
-              active={telemetry.speaker_active}
-            />
-            <VuMeter
-              label="R"
-              level={telemetry.speaker_peak_r}
-              active={telemetry.speaker_active}
-            />
+            <VuMeter label="L" level={speakerPeakL} active={speakerActive} />
+            <VuMeter label="R" level={speakerPeakR} active={speakerActive} />
           </div>
         </section>
       </DraftingFrame>
@@ -343,11 +391,7 @@ export function AudioPanel({
 
           <div className="pt-2 border-t border-zinc-100 flex items-center gap-3">
             <div className="flex-1 min-w-0">
-              <VuMeter
-                label="MIC"
-                level={telemetry.mic_peak}
-                active={telemetry.mic_active || telemetry.mic_test_state === 'recording'}
-              />
+              <VuMeter label="MIC" level={micPeak} active={micActive} />
             </div>
             <button
               type="button"
@@ -384,4 +428,4 @@ export function AudioPanel({
       </DraftingFrame>
     </div>
   );
-}
+});

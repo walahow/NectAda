@@ -4,19 +4,22 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Drafting corner ticks -->
-    <path
-        android:fillColor="#F5F5F7"
-        android:pathData="M28,28h14v3h-11v11h-3zM66,28h14v14h-3v-11h-11zM28,66h3v11h11v3h-14zM77,66h3v14h-14v-3h11z" />
-    <!-- Outer architectural frame hairline -->
-    <path
-        android:fillColor="#3F3F46"
-        android:pathData="M34,34h40v1h-40zM34,73h40v1h-40zM34,34h1v40h-1zM73,34h1v40h-1z" />
-    <!-- Emerald center live diamond -->
+    <!-- Connector bridge line between PC & Android nodes -->
     <path
         android:fillColor="#2EB846"
-        android:pathData="M54,40l14,14l-14,14l-14,-14z" />
+        android:pathData="M47,52.5h14v3h-14z" />
+    <!-- Left diamond node (PC) -->
+    <path
+        android:fillColor="#2EB846"
+        android:pathData="M38,43l11,11l-11,11l-11,-11z" />
     <path
         android:fillColor="#18181B"
-        android:pathData="M54,48l6,6l-6,6l-6,-6z" />
+        android:pathData="M38,49l5,5l-5,5l-5,-5z" />
+    <!-- Right diamond node (Android) -->
+    <path
+        android:fillColor="#2EB846"
+        android:pathData="M70,43l11,11l-11,11l-11,-11z" />
+    <path
+        android:fillColor="#18181B"
+        android:pathData="M70,49l5,5l-5,5l-5,-5z" />
 </vector>

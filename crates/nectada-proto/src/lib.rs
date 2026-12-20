@@ -1,16 +1,20 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Control channel TCP port (4-byte LE length-prefixed UTF-8 JSON).
+pub mod crypto;
+
+/// Control channel TCP port (4-byte LE length-prefixed UTF-8 JSON; AES-256-GCM encrypted after AuthOk).
 pub const CONTROL_PORT: u16 = 49200;
 /// Media port for PC -> Phone Speaker (UDP over Wi-Fi; multiplexed TCP over USB `adb forward`).
 pub const MEDIA_SPEAKER_PORT: u16 = 49201;
 /// Media port for Phone -> PC Mic & Video (UDP over Wi-Fi).
 pub const MEDIA_UPSTREAM_PORT: u16 = 49202;
+/// Dedicated USB video TCP port (4-byte LE length-prefixed whole Annex-B frames over `adb forward`).
+pub const MEDIA_VIDEO_USB_PORT: u16 = 49203;
 /// mDNS service type advertised by Android devices on LAN.
 pub const MDNS_SERVICE_TYPE: &str = "_nectada._tcp.local.";
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAGIC: [u8; 2] = *b"NA";
 pub const MEDIA_HEADER_LEN: usize = 16;
 pub const VIDEO_FRAG_HEADER_LEN: usize = 4;
@@ -21,6 +25,8 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_FRAME_SAMPLES: usize = 192;
 /// Maximum video payload per UDP fragment (fits safely under 1472 B MTU with headers).
 pub const MAX_UDP_VIDEO_PAYLOAD: usize = 1350;
+/// Maximum sealed packet size accepted on the dedicated USB video TCP pipe (2 MiB safety cap).
+pub const MAX_USB_VIDEO_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 pub mod flags {
     /// Video: keyframe (IDR). Audio: reserved / impulse marker.
@@ -236,7 +242,11 @@ pub enum ReassembleOutcome {
     },
 }
 
-/// Low-latency single-inflight video access-unit reassembler (never stalls on lost UDP frames).
+/// Pre-allocated contiguous slab size for [`VideoReassembler`] (fits 1080p keyframes with 0 allocs).
+const INITIAL_VIDEO_SLAB_CAPACITY: usize = 256 * 1024;
+
+/// Low-latency single-inflight video access-unit reassembler backed by a single reusable
+/// contiguous slab (eliminates per-fragment heap allocations and never stalls on lost UDP frames).
 pub struct VideoReassembler {
     active_frame_id: Option<u16>,
     timestamp_us: u64,
@@ -244,7 +254,11 @@ pub struct VideoReassembler {
     is_hevc: bool,
     frag_count: u8,
     received_count: u8,
-    frags: Vec<Option<Vec<u8>>>,
+    in_order: bool,
+    slab: Vec<u8>,
+    offsets: [usize; 256],
+    lens: [usize; 256],
+    present: [bool; 256],
 }
 
 impl Default for VideoReassembler {
@@ -262,15 +276,21 @@ impl VideoReassembler {
             is_hevc: false,
             frag_count: 0,
             received_count: 0,
-            frags: Vec::new(),
+            in_order: true,
+            slab: Vec::with_capacity(INITIAL_VIDEO_SLAB_CAPACITY),
+            offsets: [0; 256],
+            lens: [0; 256],
+            present: [false; 256],
         }
     }
 
     pub fn reset(&mut self) {
+        self.present[..self.frag_count as usize].fill(false);
         self.active_frame_id = None;
         self.received_count = 0;
         self.frag_count = 0;
-        self.frags.clear();
+        self.in_order = true;
+        self.slab.clear();
     }
 
     pub fn push(
@@ -298,21 +318,30 @@ impl VideoReassembler {
         }
 
         let idx = frag.frag_idx as usize;
-        if idx < self.frags.len() && self.frags[idx].is_none() {
-            self.frags[idx] = Some(payload.to_vec());
+        if idx < self.frag_count as usize && !self.present[idx] {
+            if idx != self.received_count as usize {
+                self.in_order = false;
+            }
+            let off = self.slab.len();
+            self.slab.extend_from_slice(payload);
+            self.offsets[idx] = off;
+            self.lens[idx] = payload.len();
+            self.present[idx] = true;
             self.received_count += 1;
         }
 
         let completed = if self.received_count == self.frag_count && self.frag_count > 0 {
-            let total_len: usize = self
-                .frags
-                .iter()
-                .map(|f| f.as_ref().map_or(0, Vec::len))
-                .sum();
+            let total_len = self.slab.len();
             let mut data = Vec::with_capacity(total_len);
-            for slot in &mut self.frags {
-                if let Some(chunk) = slot.take() {
-                    data.extend_from_slice(&chunk);
+            if self.in_order {
+                data.extend_from_slice(&self.slab);
+            } else {
+                for i in 0..self.frag_count as usize {
+                    if self.present[i] {
+                        let off = self.offsets[i];
+                        let len = self.lens[i];
+                        data.extend_from_slice(&self.slab[off..off + len]);
+                    }
                 }
             }
             let frame = ReassembledFrame {
@@ -322,9 +351,12 @@ impl VideoReassembler {
                 is_hevc: self.is_hevc,
                 data,
             };
+            self.present[..self.frag_count as usize].fill(false);
             self.active_frame_id = None;
             self.received_count = 0;
             self.frag_count = 0;
+            self.in_order = true;
+            self.slab.clear();
             Some(frame)
         } else {
             None
@@ -340,14 +372,15 @@ impl VideoReassembler {
     }
 
     fn start_frame(&mut self, header: &MediaHeader, frag: &VideoFragHeader) {
+        self.present[..self.frag_count as usize].fill(false);
         self.active_frame_id = Some(frag.frame_id);
         self.timestamp_us = header.timestamp_us;
         self.is_keyframe = (header.flags & flags::END_OR_KEYFRAME) != 0;
         self.is_hevc = (header.flags & flags::VIDEO_HEVC) != 0;
         self.frag_count = frag.frag_count;
         self.received_count = 0;
-        self.frags.clear();
-        self.frags.resize(frag.frag_count as usize, None);
+        self.in_order = true;
+        self.slab.clear();
     }
 }
 
@@ -412,10 +445,48 @@ pub enum CameraLens {
     Front,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    Pin,
+    Psk,
+}
+
 /// JSON messages sent over Control TCP (:49200) with a 4-byte LE length prefix.
+/// Messages after `AuthOk` are encrypted with AES-256-GCM via [`crypto::ControlCipher`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlMessage {
+    AuthInit {
+        protocol_version: u16,
+        client_id: String,
+        host_name: String,
+        client_eph_pub: String,
+        client_nonce: String,
+        has_psk: bool,
+    },
+    AuthChallenge {
+        protocol_version: u16,
+        device_id: String,
+        server_eph_pub: String,
+        server_nonce: String,
+        auth_mode: AuthMode,
+    },
+    AuthVerify {
+        client_proof: String,
+    },
+    AuthOk {
+        server_proof: String,
+        device_name: String,
+        android_api: u32,
+        native_sample_rate: u32,
+        native_burst_frames: u32,
+        speaker_udp_port: u16,
+        upstream_udp_port: u16,
+    },
+    AuthError {
+        reason: String,
+    },
     Hello {
         protocol_version: u16,
         device_name: String,
@@ -599,5 +670,58 @@ mod tests {
         assert_eq!(len + 4, framed.len());
         let decoded: ControlMessage = serde_json::from_slice(&framed[4..]).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn video_reassembler_slab_reuses_without_reallocation_across_frames() {
+        let mut r = VideoReassembler::new();
+        let initial_cap = r.slab.capacity();
+        assert!(initial_cap >= INITIAL_VIDEO_SLAB_CAPACITY);
+
+        let mut seq = 1u32;
+        for frame_id in 1..=5u16 {
+            let payload: Vec<u8> = (0..(5000 + frame_id as usize * 317))
+                .map(|i| ((i + frame_id as usize * 13) % 251) as u8)
+                .collect();
+            let frags = fragment_video_frame(
+                frame_id,
+                &mut seq,
+                frame_id as u64 * 33_333,
+                frame_id % 2 == 1,
+                frame_id == 4,
+                &payload,
+                MAX_UDP_VIDEO_PAYLOAD,
+            );
+            // Reverse order on odd frames (with duplicate fragment), in-order on even frames
+            let order: Vec<usize> = if frame_id % 2 == 1 {
+                let mut v: Vec<usize> = (0..frags.len()).rev().collect();
+                v.insert(1, frags.len() - 1); // duplicate first-arrived fragment
+                v
+            } else {
+                (0..frags.len()).collect()
+            };
+
+            let mut got = None;
+            for idx in order {
+                let pkt = &frags[idx];
+                let mh = MediaHeader::decode(&pkt[..MEDIA_HEADER_LEN]).unwrap();
+                let fh = VideoFragHeader::decode(
+                    &pkt[MEDIA_HEADER_LEN..MEDIA_HEADER_LEN + VIDEO_FRAG_HEADER_LEN],
+                )
+                .unwrap();
+                let data = &pkt[MEDIA_HEADER_LEN + VIDEO_FRAG_HEADER_LEN..];
+                if let ReassembleOutcome::Complete(f) = r.push(&mh, &fh, data) {
+                    got = Some(f);
+                }
+            }
+            let frame = got.expect("frame should complete");
+            assert_eq!(frame.frame_id, frame_id);
+            assert_eq!(frame.data, payload);
+            assert_eq!(
+                r.slab.capacity(),
+                initial_cap,
+                "slab must reuse pre-allocated capacity across frames"
+            );
+        }
     }
 }

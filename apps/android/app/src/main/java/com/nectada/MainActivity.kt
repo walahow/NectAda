@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nectada.net.AndroidTrustStore
 import com.nectada.net.NetworkInfo
 import com.nectada.service.LinkForegroundService
 import com.nectada.service.LinkStateRepository
@@ -44,42 +45,57 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         refreshPermissions()
-        LinkStateRepository.update { it.copy(localIp = NetworkInfo.getLocalIpv4Address()) }
+        val trust = AndroidTrustStore(applicationContext)
+        LinkStateRepository.update {
+            it.copy(
+                localIp = NetworkInfo.getLocalIpv4Address(),
+                trustedPcCount = trust.trustedCount()
+            )
+        }
 
         setContent {
             NectAdaTheme {
                 val uiState by LinkStateRepository.state.collectAsStateWithLifecycle()
 
-                MainScreen(
-                    state = uiState,
-                    permissions = permissionsState,
-                    onToggleService = {
-                        if (uiState.serviceRunning) {
-                            stopLinkService()
-                        } else {
-                            startLinkService()
-                        }
-                    },
-                    onEnterBlackout = {
-                        LinkStateRepository.setOledBlackout(true)
-                    },
-                    onRequestMicPermission = {
-                        singlePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    },
-                    onRequestCameraPermission = {
-                        singlePermissionLauncher.launch(Manifest.permission.CAMERA)
-                    },
-                    onRequestNotificationPermission = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            singlePermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                    }
-                )
-
                 if (uiState.oledBlackout) {
                     OledBlackoutOverlay(
                         isLinked = uiState.isLinked,
                         onWake = { LinkStateRepository.setOledBlackout(false) }
+                    )
+                } else {
+                    MainScreen(
+                        state = uiState,
+                        permissions = permissionsState,
+                        onToggleService = {
+                            if (uiState.serviceRunning) {
+                                stopLinkService()
+                            } else {
+                                startLinkService(uiState.wifiModeEnabled)
+                            }
+                        },
+                        onToggleWifiMode = { enableWifi ->
+                            setWifiMode(enableWifi)
+                        },
+                        onRotatePin = {
+                            rotatePin()
+                        },
+                        onUnpairAll = {
+                            unpairAllPcs()
+                        },
+                        onEnterBlackout = {
+                            LinkStateRepository.setOledBlackout(true)
+                        },
+                        onRequestMicPermission = {
+                            singlePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        },
+                        onRequestCameraPermission = {
+                            singlePermissionLauncher.launch(Manifest.permission.CAMERA)
+                        },
+                        onRequestNotificationPermission = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                singlePermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                        }
                     )
                 }
             }
@@ -96,9 +112,10 @@ class MainActivity : ComponentActivity() {
         permissionsState = ServicePermissions.snapshot(this)
     }
 
-    private fun startLinkService() {
+    private fun startLinkService(wifiEnabled: Boolean = LinkStateRepository.state.value.wifiModeEnabled) {
         val intent = Intent(this, LinkForegroundService::class.java).apply {
             action = LinkForegroundService.ACTION_START
+            putExtra(LinkForegroundService.EXTRA_WIFI_ENABLED, wifiEnabled)
         }
         ContextCompat.startForegroundService(this, intent)
     }
@@ -108,5 +125,39 @@ class MainActivity : ComponentActivity() {
             action = LinkForegroundService.ACTION_STOP
         }
         startService(intent)
+    }
+
+    private fun setWifiMode(enabled: Boolean) {
+        LinkStateRepository.update { it.copy(wifiModeEnabled = enabled) }
+        if (LinkStateRepository.state.value.serviceRunning) {
+            val intent = Intent(this, LinkForegroundService::class.java).apply {
+                action = LinkForegroundService.ACTION_SET_WIFI_MODE
+                putExtra(LinkForegroundService.EXTRA_WIFI_ENABLED, enabled)
+            }
+            startService(intent)
+        }
+    }
+
+    private fun rotatePin() {
+        if (LinkStateRepository.state.value.serviceRunning) {
+            val intent = Intent(this, LinkForegroundService::class.java).apply {
+                action = LinkForegroundService.ACTION_ROTATE_PIN
+            }
+            startService(intent)
+        }
+    }
+
+    private fun unpairAllPcs() {
+        if (LinkStateRepository.state.value.serviceRunning) {
+            val intent = Intent(this, LinkForegroundService::class.java).apply {
+                action = LinkForegroundService.ACTION_UNPAIR_ALL
+            }
+            startService(intent)
+        } else {
+            AndroidTrustStore(applicationContext).clearAll()
+            LinkStateRepository.update {
+                it.copy(trustedPcCount = 0, statusDetail = "All trusted PCs revoked")
+            }
+        }
     }
 }

@@ -35,6 +35,7 @@ impl VirtualCameraHost {
     /// Register and start a `CurrentUser` session virtual camera backed by `VCAM_CLSID_STR`
     /// on a dedicated MTA thread.
     pub fn start() -> Result<Self> {
+        let _ = super::shm::ensure_vcam_state_file();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
 

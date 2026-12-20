@@ -3,7 +3,7 @@
 //! discovery, and live telemetry.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -19,8 +19,13 @@ use tracing::{info, warn};
 
 pub mod audio;
 pub mod discovery;
+pub mod settings;
 pub mod transport;
+pub mod trust;
 pub mod video;
+
+pub use settings::{AppSettings, CameraSettings, MicSettings, SpeakerSettings};
+pub use trust::TrustedDeviceInfo;
 
 use audio::{
     compute_mono_peak, decode_pcm_to_f32, encode_stereo_i16_le, encode_stereo_i24_packed_le,
@@ -28,8 +33,15 @@ use audio::{
 };
 use transport::{
     build_media_packet, build_ping_packet, now_micros, ActiveTransport, AdbUsbTransport,
-    ConnectedSession, LanUdpTransport, RttEstimator, Transport, UpstreamPacket,
+    ConnectedSession, LanUdpTransport, Transport,
 };
+
+/// Monotonic milliseconds since first call, offset by 1000 so `0` unambiguously means "never".
+pub(crate) fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    (start.elapsed().as_millis() as u64).saturating_add(1_000)
+}
 
 /// Active Windows audio playback or VB-Cable sink endpoint metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +75,9 @@ pub struct DiscoveredDevice {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
     pub connected: bool,
+    pub encrypted: bool,
     pub link_kind: Option<LinkKind>,
+    pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub android_api: Option<u32>,
     pub rtt_ms: f32,
@@ -89,6 +103,26 @@ pub struct TelemetrySnapshot {
     pub mic_test_state: String,
 }
 
+/// Lightweight real-time audio meter snapshot for high-frequency UI VU polling.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct AudioLevelSnapshot {
+    pub connected: bool,
+    pub speaker_active: bool,
+    pub mic_active: bool,
+    pub speaker_peak_l: f32,
+    pub speaker_peak_r: f32,
+    pub mic_peak: f32,
+}
+
+/// Downscaled raw RGBA camera preview frame stored internally and exposed for zero-Base64 IPC.
+#[derive(Debug, Clone)]
+pub struct RawPreviewFrame {
+    pub width: u32,
+    pub height: u32,
+    pub frame_id: u64,
+    pub rgba: Vec<u8>,
+}
+
 /// Downscaled RGBA camera preview frame returned to the desktop viewfinder.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewFrame {
@@ -98,72 +132,13 @@ pub struct PreviewFrame {
     pub rgba_base64: String,
 }
 
-#[derive(Debug, Clone)]
-struct SpeakerConfig {
-    enabled: bool,
-    device_id: Option<String>,
-    pcm_24bit: bool,
-    latency_mode: LatencyMode,
-    gain: f32,
-    sync_windows_volume: bool,
-}
-
-impl Default for SpeakerConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            device_id: None,
-            pcm_24bit: true,
-            latency_mode: LatencyMode::UltraGame,
-            gain: 1.5,
-            sync_windows_volume: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct MicConfig {
-    enabled: bool,
-    sink_device_id: Option<String>,
-    gain: f32,
-    echo_guard: bool,
-}
-
-impl Default for MicConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            sink_device_id: None,
-            gain: 11.9,
-            echo_guard: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct CameraConfig {
-    enabled: bool,
-    preset: VideoPreset,
-    codec: VideoCodec,
-    lens: CameraLens,
-    torch: bool,
-    lock_ae_af: bool,
-}
-
-impl Default for CameraConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            preset: VideoPreset::Balanced,
-            codec: VideoCodec::H264,
-            lens: CameraLens::Front,
-            torch: false,
-            lock_ae_af: false,
-        }
-    }
-}
+type SpeakerConfig = SpeakerSettings;
+type MicConfig = MicSettings;
+type CameraConfig = CameraSettings;
 
 struct SessionRuntime {
+    link_kind: LinkKind,
+    usb_serial: Option<String>,
     transport: Arc<ActiveTransport>,
     tasks: Vec<JoinHandle<()>>,
     #[cfg(windows)]
@@ -172,13 +147,60 @@ struct SessionRuntime {
     speaker_pcm_tx: mpsc::Sender<Vec<f32>>,
 }
 
+/// RAII guard lowering a worker thread (e.g. video decode) to `THREAD_PRIORITY_BELOW_NORMAL`
+/// so it never preempts game render threads or MMCSS audio threads, restoring normal priority on drop.
+#[cfg(windows)]
+struct BelowNormalPriorityGuard(bool);
+
+#[cfg(windows)]
+impl BelowNormalPriorityGuard {
+    fn enter() -> Self {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) }
+            .is_ok();
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BelowNormalPriorityGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL,
+            };
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            }
+        }
+    }
+}
+
+struct ActiveSessionRefs {
+    transport: Arc<ActiveTransport>,
+    rtt_ms_bits: Arc<AtomicU32>,
+    jitter_ms_bits: Arc<AtomicU32>,
+    dropped_video_frags: Arc<AtomicU64>,
+}
+
 struct EngineInner {
     telemetry: RwLock<TelemetrySnapshot>,
+    trust_store: Mutex<trust::TrustStore>,
     speaker_cfg: RwLock<SpeakerConfig>,
+    speaker_cfg_gen: AtomicU64,
     mic_cfg: RwLock<MicConfig>,
+    mic_cfg_gen: AtomicU64,
     camera_cfg: RwLock<CameraConfig>,
-    preview: Arc<Mutex<Option<PreviewFrame>>>,
+    run_in_background: AtomicBool,
+    settings_save_lock: Mutex<()>,
+    camera_standby: AtomicBool,
+    preview: Arc<Mutex<Option<RawPreviewFrame>>>,
+    last_preview_poll_ms: Arc<AtomicU64>,
+    vcam_registered: AtomicBool,
     session: tokio::sync::Mutex<Option<SessionRuntime>>,
+    active_session: Mutex<Option<ActiveSessionRefs>>,
     #[cfg(windows)]
     capture_shared: Arc<audio::wasapi_capture::CaptureSharedState>,
     #[cfg(windows)]
@@ -197,6 +219,43 @@ struct EngineInner {
     mic_test_buffer: Mutex<Vec<f32>>,
 }
 
+/// Immediately wake the phone camera from zero-heat consumer-aware standby when a virtual camera
+/// consumer or desktop preview viewfinder requests frames.
+fn wake_camera_from_standby(inner: &EngineInner) {
+    if !inner.camera_running.load(Ordering::Acquire) {
+        return;
+    }
+    if inner
+        .camera_standby
+        .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let cam_cfg = inner.camera_cfg.read().clone();
+        if cam_cfg.enabled {
+            let tr_opt = inner
+                .active_session
+                .lock()
+                .as_ref()
+                .map(|s| Arc::clone(&s.transport));
+            if let Some(tr) = tr_opt {
+                info!("Waking phone camera from consumer-aware standby");
+                let _ = tr.send_control(ControlMessage::ConfigureCamera {
+                    enabled: true,
+                    width: 1920,
+                    height: 1080,
+                    fps: 30,
+                    preset: cam_cfg.preset,
+                    codec: cam_cfg.codec,
+                    lens: cam_cfg.lens,
+                    torch: cam_cfg.torch,
+                    lock_ae_af: cam_cfg.lock_ae_af,
+                });
+                let _ = tr.send_control(ControlMessage::RequestKeyframe);
+            }
+        }
+    }
+}
+
 /// Thread-safe core NectAda engine consumed by `apps/desktop/src-tauri`.
 #[derive(Clone)]
 pub struct NectAdaEngine {
@@ -211,27 +270,51 @@ impl Default for NectAdaEngine {
 
 impl NectAdaEngine {
     pub fn new() -> Self {
+        let saved = AppSettings::load();
+
+        #[cfg(windows)]
+        let initial_vcam_registered = video::shm::is_vcam_registered();
+        #[cfg(not(windows))]
+        let initial_vcam_registered = false;
+
         let initial = TelemetrySnapshot {
             vcam_registered: false,
             sample_rate: AUDIO_SAMPLE_RATE,
-            bit_depth: 24,
+            bit_depth: if saved.speaker.pcm_24bit { 24 } else { 16 },
             mic_test_state: "idle".to_string(),
             ..TelemetrySnapshot::default()
+        };
+        #[cfg(windows)]
+        let capture_shared = {
+            let shared = Arc::new(audio::wasapi_capture::CaptureSharedState::default());
+            shared
+                .sync_windows_volume
+                .store(saved.speaker.sync_windows_volume, Ordering::Relaxed);
+            shared
         };
         let engine = Self {
             inner: Arc::new(EngineInner {
                 telemetry: RwLock::new(initial),
-                speaker_cfg: RwLock::new(SpeakerConfig::default()),
-                mic_cfg: RwLock::new(MicConfig::default()),
-                camera_cfg: RwLock::new(CameraConfig::default()),
+                trust_store: Mutex::new(trust::TrustStore::load()),
+                speaker_cfg: RwLock::new(saved.speaker),
+                speaker_cfg_gen: AtomicU64::new(0),
+                mic_cfg: RwLock::new(saved.mic),
+                mic_cfg_gen: AtomicU64::new(0),
+                camera_cfg: RwLock::new(saved.camera),
+                run_in_background: AtomicBool::new(saved.run_in_background),
+                settings_save_lock: Mutex::new(()),
+                camera_standby: AtomicBool::new(false),
                 preview: Arc::new(Mutex::new(None)),
+                last_preview_poll_ms: Arc::new(AtomicU64::new(0)),
+                vcam_registered: AtomicBool::new(initial_vcam_registered),
                 session: tokio::sync::Mutex::new(None),
+                active_session: Mutex::new(None),
                 #[cfg(windows)]
-                capture_shared: Arc::new(audio::wasapi_capture::CaptureSharedState::default()),
+                capture_shared,
                 #[cfg(windows)]
                 vcam_host: Mutex::new(None),
-                speaker_seq: AtomicU32::new(0),
-                ping_seq: AtomicU32::new(0),
+                speaker_seq: AtomicU32::new(1),
+                ping_seq: AtomicU32::new(2),
                 probe_id: AtomicU32::new(0),
                 dropped_packets: AtomicU64::new(0),
                 mic_peak_bits: AtomicU32::new(0),
@@ -249,10 +332,34 @@ impl NectAdaEngine {
         engine
     }
 
+    pub fn get_settings(&self) -> AppSettings {
+        AppSettings {
+            speaker: self.inner.speaker_cfg.read().clone(),
+            mic: self.inner.mic_cfg.read().clone(),
+            camera: self.inner.camera_cfg.read().clone(),
+            run_in_background: self.inner.run_in_background.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn set_run_in_background(&self, enabled: bool) {
+        self.inner
+            .run_in_background
+            .store(enabled, Ordering::Release);
+        self.persist_settings();
+    }
+
+    fn persist_settings(&self) {
+        let _guard = self.inner.settings_save_lock.lock();
+        let snapshot = self.get_settings();
+        if let Err(err) = snapshot.save() {
+            warn!("failed to persist NectAda settings: {err:#}");
+        }
+    }
+
     fn ensure_vcam_host(&self) {
         #[cfg(windows)]
         {
-            if !video::shm::is_vcam_registered() {
+            if !self.inner.vcam_registered.load(Ordering::Relaxed) {
                 let _ = self.inner.vcam_host.lock().take();
                 return;
             }
@@ -271,10 +378,27 @@ impl NectAdaEngine {
         }
     }
 
+    /// Re-check HKLM Virtual Camera DLL registration, ensure the host is running if registered,
+    /// and update the cached status used by `telemetry()`.
+    pub fn refresh_vcam_status(&self) -> bool {
+        #[cfg(windows)]
+        let registered = video::shm::is_vcam_registered();
+        #[cfg(not(windows))]
+        let registered = false;
+        self.inner
+            .vcam_registered
+            .store(registered, Ordering::Relaxed);
+        self.ensure_vcam_host();
+        let status = self.vcam_status();
+        self.inner.telemetry.write().vcam_registered = status;
+        status
+    }
+
     fn vcam_status(&self) -> bool {
         #[cfg(windows)]
         {
-            video::shm::is_vcam_registered() && self.inner.vcam_host.lock().is_some()
+            self.inner.vcam_registered.load(Ordering::Relaxed)
+                && self.inner.vcam_host.lock().is_some()
         }
         #[cfg(not(windows))]
         {
@@ -305,25 +429,49 @@ impl NectAdaEngine {
     }
 
     pub async fn discover_devices(&self) -> Result<Vec<DiscoveredDevice>> {
-        self.ensure_vcam_host();
-        self.inner.telemetry.write().vcam_registered = self.vcam_status();
+        self.refresh_vcam_status();
         discovery::discover_all().await
     }
 
-    pub async fn connect_usb(&self, serial: Option<String>) -> Result<()> {
-        self.disconnect().await?;
-        let session = AdbUsbTransport::connect(serial).await?;
-        self.install_session(LinkKind::Usb, session).await
+    pub fn list_trusted_devices(&self) -> Vec<TrustedDeviceInfo> {
+        self.inner.trust_store.lock().list_devices()
     }
 
-    pub async fn connect_wifi(&self, host: String, port: u16) -> Result<()> {
+    pub fn unpair_device(&self, device_id: &str) -> Result<()> {
+        self.inner.trust_store.lock().remove_device(device_id)
+    }
+
+    pub fn clear_trusted_devices(&self) -> Result<()> {
+        self.inner.trust_store.lock().clear_all()
+    }
+
+    pub async fn connect_usb(
+        &self,
+        serial: Option<String>,
+        pairing_pin: Option<String>,
+    ) -> Result<()> {
+        self.disconnect().await?;
+        let session =
+            AdbUsbTransport::connect(serial.clone(), &self.inner.trust_store, pairing_pin).await?;
+        self.install_session(LinkKind::Usb, serial, session).await
+    }
+
+    pub async fn connect_wifi(
+        &self,
+        host: String,
+        port: u16,
+        pairing_pin: Option<String>,
+    ) -> Result<()> {
         self.disconnect().await?;
         let port = if port == 0 { CONTROL_PORT } else { port };
-        let session = LanUdpTransport::connect(&host, port).await?;
-        self.install_session(LinkKind::Wifi, session).await
+        let session =
+            LanUdpTransport::connect(&host, port, &self.inner.trust_store, pairing_pin).await?;
+        self.install_session(LinkKind::Wifi, None, session).await
     }
 
     pub async fn disconnect(&self) -> Result<()> {
+        *self.inner.active_session.lock() = None;
+        self.inner.camera_standby.store(false, Ordering::Release);
         let old = self.inner.session.lock().await.take();
         if let Some(rt) = old {
             #[cfg(windows)]
@@ -333,7 +481,11 @@ impl NectAdaEngine {
             for task in rt.tasks {
                 task.abort();
             }
+            if rt.link_kind == LinkKind::Usb {
+                transport::remove_adb_forward(rt.usb_serial.as_deref()).await;
+            }
         }
+        *self.inner.preview.lock() = None;
         self.inner.speaker_running.store(false, Ordering::Release);
         self.inner.mic_running.store(false, Ordering::Release);
         self.inner.camera_running.store(false, Ordering::Release);
@@ -345,11 +497,16 @@ impl NectAdaEngine {
         {
             self.inner.capture_shared.peak_l_bits.store(0, Ordering::Relaxed);
             self.inner.capture_shared.peak_r_bits.store(0, Ordering::Relaxed);
+            if let Ok(mut sink) = video::shm::SharedMemoryVideoSink::open() {
+                sink.clear_frames();
+            }
         }
 
         let mut tel = self.inner.telemetry.write();
         tel.connected = false;
+        tel.encrypted = false;
         tel.link_kind = None;
+        tel.device_id = None;
         tel.device_name = None;
         tel.android_api = None;
         tel.speaker_active = false;
@@ -383,6 +540,7 @@ impl NectAdaEngine {
             cfg.sync_windows_volume = sync_windows_volume;
             prev
         };
+        self.inner.speaker_cfg_gen.fetch_add(1, Ordering::Release);
         #[cfg(windows)]
         self.inner
             .capture_shared
@@ -432,6 +590,7 @@ impl NectAdaEngine {
         }
         #[cfg(not(windows))]
         let _ = prev_dev;
+        self.persist_settings();
         Ok(())
     }
 
@@ -460,6 +619,7 @@ impl NectAdaEngine {
             cfg.gain = gain.clamp(0.0, 16.0);
             cfg.echo_guard = echo_guard;
         }
+        self.inner.mic_cfg_gen.fetch_add(1, Ordering::Release);
         self.inner.mic_running.store(enabled, Ordering::Release);
         {
             let mut tel = self.inner.telemetry.write();
@@ -476,6 +636,7 @@ impl NectAdaEngine {
                 mic_gain: 1.0,
             });
         }
+        self.persist_settings();
         Ok(())
     }
 
@@ -498,8 +659,19 @@ impl NectAdaEngine {
             cfg.lock_ae_af = lock_ae_af;
         }
         if enabled {
-            self.ensure_vcam_host();
+            self.refresh_vcam_status();
+        } else {
+            #[cfg(windows)]
+            self.inner
+                .vcam_registered
+                .store(video::shm::is_vcam_registered(), Ordering::Relaxed);
+            *self.inner.preview.lock() = None;
+            #[cfg(windows)]
+            if let Ok(mut sink) = video::shm::SharedMemoryVideoSink::open() {
+                sink.clear_frames();
+            }
         }
+        self.inner.camera_standby.store(false, Ordering::Release);
         self.inner.camera_running.store(enabled, Ordering::Release);
         {
             let mut tel = self.inner.telemetry.write();
@@ -520,6 +692,7 @@ impl NectAdaEngine {
                 lock_ae_af,
             });
         }
+        self.persist_settings();
         Ok(())
     }
 
@@ -766,13 +939,72 @@ impl NectAdaEngine {
             snap.speaker_peak_r = pr;
         }
         snap.mic_peak = f32::from_bits(self.inner.mic_peak_bits.load(Ordering::Relaxed));
-        snap.dropped_packets = self.inner.dropped_packets.load(Ordering::Relaxed);
+        let extra_dropped = if let Some(active) = self.inner.active_session.lock().as_ref() {
+            let rtt = f32::from_bits(active.rtt_ms_bits.load(Ordering::Relaxed));
+            let jitter = f32::from_bits(active.jitter_ms_bits.load(Ordering::Relaxed));
+            if rtt > 0.0 || snap.rtt_ms == 0.0 {
+                snap.rtt_ms = rtt;
+                snap.jitter_ms = jitter;
+            }
+            active.dropped_video_frags.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        snap.dropped_packets = self
+            .inner
+            .dropped_packets
+            .load(Ordering::Relaxed)
+            .saturating_add(extra_dropped);
         snap.vcam_registered = self.vcam_status();
         snap
     }
 
-    pub fn latest_preview_frame(&self) -> Option<PreviewFrame> {
+    pub fn audio_levels(&self) -> AudioLevelSnapshot {
+        let (connected, speaker_active, mic_active) = {
+            let tel = self.inner.telemetry.read();
+            (tel.connected, tel.speaker_active, tel.mic_active)
+        };
+        #[cfg(windows)]
+        let (speaker_peak_l, speaker_peak_r) = self.inner.capture_shared.peaks();
+        #[cfg(not(windows))]
+        let (speaker_peak_l, speaker_peak_r) = (0.0, 0.0);
+        let mic_peak = f32::from_bits(self.inner.mic_peak_bits.load(Ordering::Relaxed));
+        AudioLevelSnapshot {
+            connected,
+            speaker_active,
+            mic_active,
+            speaker_peak_l,
+            speaker_peak_r,
+            mic_peak,
+        }
+    }
+
+    pub fn latest_preview_rgba(&self) -> Option<RawPreviewFrame> {
+        if settings::is_fullscreen_game_active() {
+            return None;
+        }
+        self.inner
+            .last_preview_poll_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+        wake_camera_from_standby(&self.inner);
         self.inner.preview.lock().clone()
+    }
+
+    pub fn latest_preview_frame(&self) -> Option<PreviewFrame> {
+        if settings::is_fullscreen_game_active() {
+            return None;
+        }
+        self.inner
+            .last_preview_poll_ms
+            .store(monotonic_ms(), Ordering::Relaxed);
+        wake_camera_from_standby(&self.inner);
+        let raw = self.inner.preview.lock().clone()?;
+        Some(PreviewFrame {
+            width: raw.width,
+            height: raw.height,
+            frame_id: raw.frame_id,
+            rgba_base64: video::base64_encode(&raw.rgba),
+        })
     }
 
     pub fn get_local_pairing_uri(&self) -> String {
@@ -780,16 +1012,47 @@ impl NectAdaEngine {
         format!("nectada://{ip}:{CONTROL_PORT}")
     }
 
-    async fn install_session(&self, link_kind: LinkKind, session: ConnectedSession) -> Result<()> {
+    async fn install_session(
+        &self,
+        link_kind: LinkKind,
+        usb_serial: Option<String>,
+        session: ConnectedSession,
+    ) -> Result<()> {
         let transport = session.transport.clone();
         let spk_cfg = self.inner.speaker_cfg.read().clone();
         let mic_cfg = self.inner.mic_cfg.read().clone();
         let cam_cfg = self.inner.camera_cfg.read().clone();
 
+        self.inner
+            .speaker_running
+            .store(spk_cfg.enabled, Ordering::Release);
+        self.inner
+            .mic_running
+            .store(mic_cfg.enabled, Ordering::Release);
+        self.inner
+            .camera_running
+            .store(cam_cfg.enabled, Ordering::Release);
+        self.inner.camera_standby.store(false, Ordering::Release);
+        *self.inner.active_session.lock() = Some(ActiveSessionRefs {
+            transport: Arc::clone(&transport),
+            rtt_ms_bits: Arc::clone(&session.rtt_ms_bits),
+            jitter_ms_bits: Arc::clone(&session.jitter_ms_bits),
+            dropped_video_frags: Arc::clone(&session.dropped_video_frags),
+        });
+        // Reset per-session media sequence counters (ping_seq starts at 2 so seq=0 on :49201
+        // and seq=1 on :49202 stay unique to dual-pipe USB auth pings).
+        self.inner.speaker_seq.store(1, Ordering::Release);
+        self.inner.ping_seq.store(2, Ordering::Release);
+        if cam_cfg.enabled {
+            self.ensure_vcam_host();
+        }
+
         {
             let mut tel = self.inner.telemetry.write();
             tel.connected = true;
+            tel.encrypted = true;
             tel.link_kind = Some(link_kind);
+            tel.device_id = Some(session.device_id.clone());
             tel.device_name = Some(session.device_name.clone());
             tel.android_api = Some(session.android_api);
             tel.speaker_active = spk_cfg.enabled;
@@ -848,15 +1111,18 @@ impl NectAdaEngine {
             }
         }));
 
-        // 2. Heartbeat + media Ping + bitrate/FPS telemetry aggregator (1 Hz)
+        // 2. Heartbeat + media Ping + bitrate/FPS telemetry aggregator + consumer-aware camera standby (1 Hz)
         let inner_hb = Arc::clone(&self.inner);
         let tr_hb = Arc::clone(&transport);
         let tx_bytes = session.tx_bytes;
         let rx_bytes = session.rx_bytes;
+        let hb_rtt_bits = session.rtt_ms_bits;
+        let hb_jitter_bits = session.jitter_ms_bits;
         tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             let mut last_tx = 0u64;
             let mut last_rx = 0u64;
+            let mut idle_cam_secs = 0u32;
             loop {
                 interval.tick().await;
                 let _ = tr_hb.send_control(ControlMessage::Heartbeat {
@@ -874,59 +1140,100 @@ impl NectAdaEngine {
                 last_rx = cur_rx;
 
                 let frames = inner_hb.video_frames_window.swap(0, Ordering::AcqRel);
-                let mut tel = inner_hb.telemetry.write();
-                tel.tx_kbps = (d_tx as f32 * 8.0) / 1000.0;
-                tel.rx_kbps = (d_rx as f32 * 8.0) / 1000.0;
-                tel.video_fps = frames as f32;
-            }
-        }));
+                let connected = {
+                    let mut tel = inner_hb.telemetry.write();
+                    tel.tx_kbps = (d_tx as f32 * 8.0) / 1000.0;
+                    tel.rx_kbps = (d_rx as f32 * 8.0) / 1000.0;
+                    tel.video_fps = frames as f32;
+                    let rtt = f32::from_bits(hb_rtt_bits.load(Ordering::Relaxed));
+                    let jitter = f32::from_bits(hb_jitter_bits.load(Ordering::Relaxed));
+                    if rtt > 0.0 {
+                        tel.rtt_ms = rtt;
+                        tel.jitter_ms = jitter;
+                    }
+                    tel.connected
+                };
 
-        // 3. Upstream media demux task: Mic PCM -> WASAPI Render Sink, Video -> MF DXVA Decoder, Pong -> RTT
-        let inner_up = Arc::clone(&self.inner);
-        let tr_up = Arc::clone(&transport);
-        let mut upstream_rx = session.upstream_rx;
-        let (mic_tx, mut mic_rx) = mpsc::channel::<(bool, bool, Vec<u8>)>(64);
-        let (vid_tx, mut vid_rx) = mpsc::channel::<(nectada_proto::MediaHeader, nectada_proto::VideoFragHeader, Vec<u8>)>(128);
-
-        tasks.push(tokio::spawn(async move {
-            let mut rtt = RttEstimator::default();
-            while let Some(pkt) = upstream_rx.recv().await {
-                match pkt {
-                    UpstreamPacket::Pong { header } => {
-                        let sent_opt = tr_up.ping_sent_at.lock().take();
-                        if let Some((seq, t0)) = sent_opt {
-                            if seq == header.seq {
-                                rtt.record_sample(t0.elapsed().as_secs_f32() * 1000.0);
-                                let mut tel = inner_up.telemetry.write();
-                                tel.rtt_ms = rtt.rtt_ms();
-                                tel.jitter_ms = rtt.jitter_ms();
+                // Consumer-aware camera standby: pause phone camera encoder when neither
+                // Windows FrameServer (vcam) nor desktop preview viewfinder has polled for >= 3s.
+                let cam_cfg = inner_hb.camera_cfg.read().clone();
+                if connected && cam_cfg.enabled {
+                    let last_poll = inner_hb.last_preview_poll_ms.load(Ordering::Relaxed);
+                    let preview_active =
+                        last_poll != 0 && monotonic_ms().saturating_sub(last_poll) <= 2_500;
+                    #[cfg(windows)]
+                    let vcam_active = video::shm::has_active_vcam_consumers();
+                    #[cfg(not(windows))]
+                    let vcam_active = false;
+                    let needed = vcam_active || preview_active;
+                    if needed {
+                        idle_cam_secs = 0;
+                        if inner_hb.camera_standby.load(Ordering::Acquire) {
+                            wake_camera_from_standby(&inner_hb);
+                        }
+                    } else {
+                        idle_cam_secs = idle_cam_secs.saturating_add(1);
+                        if idle_cam_secs >= 3
+                            && inner_hb
+                                .camera_standby
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            info!(
+                                "No virtual camera or preview consumers for {}s; entering zero-heat camera standby",
+                                idle_cam_secs
+                            );
+                            let _ = tr_hb.send_control(ControlMessage::ConfigureCamera {
+                                enabled: false,
+                                width: 1920,
+                                height: 1080,
+                                fps: 30,
+                                preset: cam_cfg.preset,
+                                codec: cam_cfg.codec,
+                                lens: cam_cfg.lens,
+                                torch: false,
+                                lock_ae_af: cam_cfg.lock_ae_af,
+                            });
+                            *inner_hb.preview.lock() = None;
+                            #[cfg(windows)]
+                            if let Ok(mut sink) = video::shm::SharedMemoryVideoSink::open() {
+                                sink.clear_frames();
                             }
                         }
                     }
-                    UpstreamPacket::MicPcm { header, payload } => {
-                        let is_24 = (header.flags & flags::PCM_24BIT) != 0;
-                        let is_stereo = (header.flags & flags::STEREO) != 0;
-                        let _ = mic_tx.try_send((is_24, is_stereo, payload));
-                    }
-                    UpstreamPacket::VideoFrag { header, frag, payload } => {
-                        if vid_tx.try_send((header, frag, payload)).is_err() {
-                            inner_up.dropped_packets.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
+                } else {
+                    idle_cam_secs = 0;
                 }
             }
         }));
 
-        // 4. Dedicated Mic Render task (VB-Cable / WASAPI render sink + EchoGuard)
+        // 3. Dedicated Mic Render task (MMCSS Pro Audio, VB-Cable / WASAPI render sink + EchoGuard)
+        // Receives directly from transport RX without an intermediate demux hop.
+        let mut mic_rx = session.mic_rx;
+        let mut vid_rx = session.video_rx;
         let inner_mic = Arc::clone(&self.inner);
         tasks.push(tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            let _mmcss = audio::MmcssGuard::enter_pro_audio();
+
             let mut active_sink_key: Option<(Option<String>, Option<String>)> = None;
             let mut sink: Box<dyn AudioOutputSink> = Box::new(NullAudioSink::default());
             let mut gate = EchoGuardAndGate::default();
             let mut decoded = Vec::with_capacity(512);
+            let mut cached_mic_gen = u64::MAX;
+            let mut cached_spk_gen = u64::MAX;
+            let mut cfg = MicConfig::default();
+            let mut spk_loopback_id: Option<String> = None;
+
             while let Some((is_24, is_stereo, payload)) = mic_rx.blocking_recv() {
                 let testing_rec = inner_mic.mic_test_recording.load(Ordering::Acquire);
-                let cfg = inner_mic.mic_cfg.read().clone();
+                let cur_mic_gen = inner_mic.mic_cfg_gen.load(Ordering::Acquire);
+                let mut config_changed = false;
+                if cur_mic_gen != cached_mic_gen {
+                    cfg = inner_mic.mic_cfg.read().clone();
+                    cached_mic_gen = cur_mic_gen;
+                    config_changed = true;
+                }
                 if !cfg.enabled && !testing_rec {
                     continue;
                 }
@@ -955,21 +1262,29 @@ impl NectAdaEngine {
                     }
                     continue;
                 }
-                let spk_loopback_id = {
-                    let spk = inner_mic.speaker_cfg.read();
-                    if spk.enabled {
-                        spk.device_id.clone()
-                    } else {
-                        None
+
+                let cur_spk_gen = inner_mic.speaker_cfg_gen.load(Ordering::Acquire);
+                if cur_spk_gen != cached_spk_gen {
+                    spk_loopback_id = {
+                        let spk = inner_mic.speaker_cfg.read();
+                        if spk.enabled {
+                            spk.device_id.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    cached_spk_gen = cur_spk_gen;
+                    config_changed = true;
+                }
+                if config_changed || active_sink_key.is_none() {
+                    let desired_key = Some((cfg.sink_device_id.clone(), spk_loopback_id.clone()));
+                    if desired_key != active_sink_key {
+                        active_sink_key = desired_key;
+                        sink = open_mic_sink(
+                            cfg.sink_device_id.as_deref(),
+                            spk_loopback_id.as_deref(),
+                        );
                     }
-                };
-                let desired_key = Some((cfg.sink_device_id.clone(), spk_loopback_id.clone()));
-                if desired_key != active_sink_key {
-                    active_sink_key = desired_key;
-                    sink = open_mic_sink(
-                        cfg.sink_device_id.as_deref(),
-                        spk_loopback_id.as_deref(),
-                    );
                 }
                 #[cfg(windows)]
                 {
@@ -986,12 +1301,14 @@ impl NectAdaEngine {
             }
         }));
 
-        // 5. Dedicated Video Decode + SHM task (Media Foundation DXVA -> C:\ProgramData\NectAda\video_frame.shm)
+        // 4. Dedicated Video Decode + SHM task (Media Foundation DXVA -> C:\ProgramData\NectAda\video_frame.shm)
+        // Runs at THREAD_PRIORITY_BELOW_NORMAL so video decode never preempts game render or MMCSS audio.
         let inner_vid = Arc::clone(&self.inner);
         let tr_vid = Arc::clone(&transport);
         tasks.push(tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
             {
+                let _prio_guard = BelowNormalPriorityGuard::enter();
                 let sink = match video::shm::SharedMemoryVideoSink::open() {
                     Ok(s) => s,
                     Err(err) => {
@@ -999,10 +1316,15 @@ impl NectAdaEngine {
                         return;
                     }
                 };
-                let mut pipeline =
-                    video::mf_decoder::VideoPipeline::new(sink, Arc::clone(&inner_vid.preview));
+                let mut pipeline = video::mf_decoder::VideoPipeline::new(
+                    sink,
+                    Arc::clone(&inner_vid.preview),
+                    Arc::clone(&inner_vid.last_preview_poll_ms),
+                );
                 while let Some((hdr, frag, payload)) = vid_rx.blocking_recv() {
-                    if !inner_vid.camera_running.load(Ordering::Relaxed) {
+                    if !inner_vid.camera_running.load(Ordering::Relaxed)
+                        || inner_vid.camera_standby.load(Ordering::Relaxed)
+                    {
                         continue;
                     }
                     let (decoded, dropped) = pipeline.push_fragment(&hdr, &frag, &payload);
@@ -1023,7 +1345,7 @@ impl NectAdaEngine {
             }
         }));
 
-        // 6. WASAPI Loopback capture -> Speaker PCM packets
+        // 5. WASAPI Loopback capture -> Speaker PCM packets (cached config via speaker_cfg_gen: 0 allocs/sec)
         #[cfg(windows)]
         let (capture_opt, speaker_pcm_tx) = {
             let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<f32>>(64);
@@ -1046,11 +1368,17 @@ impl NectAdaEngine {
             let tr_spk = Arc::clone(&transport);
             tasks.push(tokio::spawn(async move {
                 let mut encoded = Vec::with_capacity(1200);
+                let mut cached_gen = u64::MAX;
+                let mut cfg = SpeakerConfig::default();
                 while let Some(frame) = pcm_rx.recv().await {
                     if inner_spk.mic_test_active.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let cfg = inner_spk.speaker_cfg.read().clone();
+                    let cur_gen = inner_spk.speaker_cfg_gen.load(Ordering::Acquire);
+                    if cur_gen != cached_gen {
+                        cfg = inner_spk.speaker_cfg.read().clone();
+                        cached_gen = cur_gen;
+                    }
                     if !cfg.enabled {
                         continue;
                     }
@@ -1077,8 +1405,10 @@ impl NectAdaEngine {
             (cap_opt, pcm_tx)
         };
 
-        info!("NectAda session connected ({link_kind:?})");
+        info!("NectAda encrypted session connected ({link_kind:?})");
         *self.inner.session.lock().await = Some(SessionRuntime {
+            link_kind,
+            usb_serial,
             transport,
             tasks,
             #[cfg(windows)]
@@ -1131,5 +1461,41 @@ mod tests {
         assert_eq!(tel.sample_rate, 48_000);
         assert_eq!(tel.bit_depth, 24);
         assert!(engine.latest_preview_frame().is_none());
+        assert!(engine.latest_preview_rgba().is_none());
+    }
+
+    #[test]
+    fn audio_levels_and_lazy_preview_base64_work() {
+        let engine = NectAdaEngine::new();
+        let lvl = engine.audio_levels();
+        assert!(!lvl.connected);
+        assert!(!lvl.speaker_active);
+        assert!(!lvl.mic_active);
+        assert_eq!(lvl.speaker_peak_l, 0.0);
+        assert_eq!(lvl.speaker_peak_r, 0.0);
+        assert_eq!(lvl.mic_peak, 0.0);
+
+        // Before any preview poll, last_preview_poll_ms is 0 ("never polled").
+        assert_eq!(engine.inner.last_preview_poll_ms.load(Ordering::Relaxed), 0);
+
+        *engine.inner.preview.lock() = Some(RawPreviewFrame {
+            width: 1,
+            height: 1,
+            frame_id: 42,
+            rgba: vec![10, 20, 30, 255],
+        });
+
+        let raw = engine.latest_preview_rgba().expect("raw frame present");
+        assert_eq!((raw.width, raw.height, raw.frame_id), (1, 1, 42));
+        assert_eq!(raw.rgba, vec![10, 20, 30, 255]);
+        let polled_at = engine.inner.last_preview_poll_ms.load(Ordering::Relaxed);
+        assert!(polled_at >= 1_000);
+
+        let b64 = engine.latest_preview_frame().expect("legacy preview frame");
+        assert_eq!(b64.frame_id, 42);
+        assert_eq!(b64.rgba_base64, video::base64_encode(&[10, 20, 30, 255]));
+
+        let vcam = engine.refresh_vcam_status();
+        assert_eq!(vcam, engine.telemetry().vcam_registered);
     }
 }

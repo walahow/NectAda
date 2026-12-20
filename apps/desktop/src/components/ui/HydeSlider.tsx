@@ -1,7 +1,8 @@
-import { useEffect, useId, useRef, type CSSProperties } from 'react';
+import { useEffect, useId, useRef, type CSSProperties, type ReactNode } from 'react';
 
 interface HydeSliderProps {
   label: string;
+  labelAction?: ReactNode;
   value: number;
   min?: number;
   max?: number;
@@ -16,6 +17,7 @@ interface HydeSliderProps {
  */
 export function HydeSlider({
   label,
+  labelAction,
   value,
   min = 0,
   max = 150,
@@ -40,13 +42,16 @@ export function HydeSlider({
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between gap-2">
-        <label
-          htmlFor={id}
-          className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500"
-        >
-          {label}
-        </label>
-        <span className="font-mono text-[11px] font-bold tabular-nums text-zinc-900">
+        <div className="flex items-center gap-2 min-w-0">
+          <label
+            htmlFor={id}
+            className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-zinc-500 whitespace-nowrap"
+          >
+            {label}
+          </label>
+          {labelAction}
+        </div>
+        <span className="font-mono text-[11px] font-bold tabular-nums text-zinc-900 shrink-0">
           {formatted}
         </span>
       </div>

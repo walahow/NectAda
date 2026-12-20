@@ -111,7 +111,7 @@ public:
 private:
     alignas(64) std::atomic<size_t> writeIdx_{0};
     alignas(64) std::atomic<size_t> readIdx_{0};
-    T buffer_[Capacity]{};
+    alignas(64) T buffer_[Capacity]{};
 };
 
 }  // namespace nectada

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 
 interface TrailItem {
   id: string;
@@ -16,7 +16,7 @@ interface InteractiveGridBackgroundProps {
  * HYDE-inspired 40x40 technical SVG grid background with radial vignette mask
  * and lightweight 60fps hover square trails on desktop pointers.
  */
-export function InteractiveGridBackground({
+export const InteractiveGridBackground = memo(function InteractiveGridBackground({
   width = 40,
   height = 40,
   maskSize = 'min(92vw, 88vh, 1240px)',
@@ -24,7 +24,7 @@ export function InteractiveGridBackground({
   const [trail, setTrail] = useState<TrailItem[]>([]);
   const svgRef = useRef<SVGSVGElement>(null);
   const lastPos = useRef<{ x: number; y: number } | null>(null);
-  const timers = useRef<number[]>([]);
+  const timers = useRef<Set<number>>(new Set());
 
   const handleMove = useCallback(
     (clientX: number, clientY: number) => {
@@ -43,9 +43,10 @@ export function InteractiveGridBackground({
       setTrail((prev) => [...prev.slice(-14), { id, x: gx, y: gy }]);
 
       const t = window.setTimeout(() => {
+        timers.current.delete(t);
         setTrail((prev) => prev.filter((item) => item.id !== id));
       }, 1300);
-      timers.current.push(t);
+      timers.current.add(t);
     },
     [width, height]
   );
@@ -58,8 +59,8 @@ export function InteractiveGridBackground({
     window.addEventListener('mousemove', onMouseMove, { passive: true });
     return () => {
       window.removeEventListener('mousemove', onMouseMove);
-      for (const t of timers.current) clearTimeout(t);
-      timers.current = [];
+      for (const t of timers.current) window.clearTimeout(t);
+      timers.current.clear();
     };
   }, [handleMove]);
 
@@ -106,4 +107,4 @@ export function InteractiveGridBackground({
       </svg>
     </div>
   );
-}
+});

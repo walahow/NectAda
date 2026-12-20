@@ -1,8 +1,12 @@
 #include "oboe_engine.h"
 
 #include <android/log.h>
+#include <dlfcn.h>
+#include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -15,6 +19,62 @@ constexpr float kInvI16 = 1.0f / 32768.0f;
 constexpr float kInvI24 = 1.0f / 8388608.0f;
 constexpr double kMaxDriftCorrection = 0.0012;  // ±0.12% (~2 cents, inaudible)
 constexpr int32_t kFadeInLength = 96;          // 2.0 ms smooth anti-pop crossfade @ 48 kHz
+constexpr float kDenormalThreshold = 1e-6f;
+constexpr int64_t kAdpfTargetDurationNs = 4'000'000LL;  // 4.0 ms (192 frames @ 48 kHz)
+constexpr int32_t kAdpfReportCadence = 64;              // ~256 ms between ADPF reports
+
+struct AdpfApi {
+    using GetManagerFn = APerformanceHintManager* (*)();
+    using CreateSessionFn = APerformanceHintSession* (*)(
+        APerformanceHintManager*, const int32_t*, size_t, int64_t);
+    using ReportActualWorkDurationFn = int (*)(APerformanceHintSession*, int64_t);
+    using CloseSessionFn = void (*)(APerformanceHintSession*);
+
+    GetManagerFn getManager{nullptr};
+    CreateSessionFn createSession{nullptr};
+    ReportActualWorkDurationFn reportActualWorkDuration{nullptr};
+    CloseSessionFn closeSession{nullptr};
+    APerformanceHintManager* manager{nullptr};
+    bool available{false};
+
+    AdpfApi() {
+        void* handle = dlopen("libandroid.so", RTLD_NOW);
+        if (!handle) {
+            return;
+        }
+        getManager = reinterpret_cast<GetManagerFn>(
+            dlsym(handle, "APerformanceHint_getManager"));
+        createSession = reinterpret_cast<CreateSessionFn>(
+            dlsym(handle, "APerformanceHint_createSession"));
+        reportActualWorkDuration = reinterpret_cast<ReportActualWorkDurationFn>(
+            dlsym(handle, "APerformanceHint_reportActualWorkDuration"));
+        closeSession = reinterpret_cast<CloseSessionFn>(
+            dlsym(handle, "APerformanceHint_closeSession"));
+        if (getManager && createSession && reportActualWorkDuration && closeSession) {
+            manager = getManager();
+            available = (manager != nullptr);
+        }
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "ADPF performance hint API %s",
+                            available ? "available" : "unavailable (Android < 13 or unsupported)");
+    }
+
+    static const AdpfApi& instance() {
+        static const AdpfApi api;
+        return api;
+    }
+};
+
+inline int64_t monotonicNowNs() noexcept {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL +
+           static_cast<int64_t>(ts.tv_nsec);
+}
+
+inline float flushDenormal(float x) noexcept {
+    return (std::fabs(x) < kDenormalThreshold) ? 0.0f : x;
+}
 
 inline int16_t readLeI16(const uint8_t* p) noexcept {
     const uint16_t u = static_cast<uint16_t>(p[0]) |
@@ -54,9 +114,68 @@ void OboeEngine::resetSpeakerPlaybackState() {
     curFrame_ = {0.0f, 0.0f};
     lastOutL_ = 0.0f;
     lastOutR_ = 0.0f;
-    currentGain_ = speakerGain_.load(std::memory_order_relaxed);
+    currentGain_ = flushDenormal(speakerGain_.load(std::memory_order_relaxed));
     fadeInFrames_ = 0;
     speakerPrimedTelemetry_.store(false, std::memory_order_relaxed);
+}
+
+void OboeEngine::wakeMicWaiters() {
+    {
+        std::lock_guard<std::mutex> lk(micWaitMu_);
+        micWakeNeeded_.store(false, std::memory_order_release);
+    }
+    micWaitCv_.notify_all();
+}
+
+void OboeEngine::ensureAdpfSessionCreated() {
+    if (adpfSessionAttempted_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const int32_t tid = adpfTid_.load(std::memory_order_acquire);
+    if (tid <= 0) {
+        return;
+    }
+    const auto& api = AdpfApi::instance();
+    if (!api.available) {
+        adpfSessionAttempted_.store(true, std::memory_order_release);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(adpfMutex_);
+    if (adpfSessionAttempted_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    adpfSessionAttempted_.store(true, std::memory_order_release);
+    if (!speakerDesired_.load(std::memory_order_acquire)) {
+        return;
+    }
+    const int32_t tids[1] = {tid};
+    APerformanceHintSession* session =
+        api.createSession(api.manager, tids, 1, kAdpfTargetDurationNs);
+    if (session) {
+        adpfSession_.store(session, std::memory_order_release);
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+                            "ADPF hint session created (tid=%d target=%lldns)",
+                            tid, static_cast<long long>(kAdpfTargetDurationNs));
+    } else {
+        __android_log_print(ANDROID_LOG_WARN, kTag,
+                            "ADPF createSession returned null (tid=%d)", tid);
+    }
+}
+
+void OboeEngine::closeAdpfSession() {
+    std::lock_guard<std::mutex> lk(adpfMutex_);
+    APerformanceHintSession* session =
+        adpfSession_.exchange(nullptr, std::memory_order_acq_rel);
+    adpfTid_.store(0, std::memory_order_release);
+    adpfSessionAttempted_.store(false, std::memory_order_release);
+    adpfCallbackCount_ = 0;
+    adpfMaxWorkNs_ = 0;
+    if (session) {
+        const auto& api = AdpfApi::instance();
+        if (api.closeSession) {
+            api.closeSession(session);
+        }
+    }
 }
 
 bool OboeEngine::openSpeakerLocked(float targetBufferMs) {
@@ -110,11 +229,19 @@ bool OboeEngine::openSpeakerLocked(float targetBufferMs) {
     }
 
     const int32_t burst = std::max(stream->getFramesPerBurst(), 64);
-    // Triple-burst hardware DMA buffer stays glitch-free during concurrent 1080p camera + GC pauses.
-    const int32_t desiredBuf = std::min(burst * 3, stream->getBufferCapacityInFrames());
+    const int32_t capacity = stream->getBufferCapacityInFrames();
+    // Adaptive hardware DMA burst sizing: start at 2x burst (-4 ms HW latency) on low-latency USB
+    // when underrun-free, and automatically expand to 3x burst if any underrun occurs.
+    const bool useDoubleBurst = (targetBufferMs <= 14.0f) &&
+                                (speakerUnderruns_.load(std::memory_order_relaxed) == 0);
+    const int32_t burstMult = useDoubleBurst ? 2 : 3;
+    const int32_t desiredBuf = std::min(burst * burstMult, capacity);
     if (desiredBuf > 0) {
         stream->setBufferSizeInFrames(desiredBuf);
     }
+    speakerBurstMultiplier_.store(burstMult, std::memory_order_relaxed);
+    const auto xrunInit = stream->getXRunCount();
+    initialStreamXRuns_ = xrunInit ? xrunInit.value() : 0;
 
     speakerSampleRate_.store(stream->getSampleRate(), std::memory_order_relaxed);
     nativeBurstFrames_.store(burst, std::memory_order_relaxed);
@@ -125,7 +252,13 @@ bool OboeEngine::openSpeakerLocked(float targetBufferMs) {
         stream->getAudioApi() == oboe::AudioApi::AAudio ? 1 : 2,
         std::memory_order_relaxed);
 
-    speakerRing_.clear();
+    // Stream is not started yet (consumer inactive); serialize against producer before clearing.
+    {
+        std::lock_guard<std::mutex> pushLock(speakerPushMutex_);
+        speakerRing_.clear();
+        closeAdpfSession();
+    }
+    speakerResetRequested_.store(false, std::memory_order_release);
     resetSpeakerPlaybackState();
 
     const oboe::Result startRes = stream->requestStart();
@@ -141,11 +274,12 @@ bool OboeEngine::openSpeakerLocked(float targetBufferMs) {
 
     speakerStream_ = std::move(stream);
     __android_log_print(ANDROID_LOG_INFO, kTag,
-                        "Speaker started: api=%d sharing=%d sr=%d burst=%d fmt=%d",
+                        "Speaker started: api=%d sharing=%d sr=%d burst=%d dma=%dx fmt=%d",
                         speakerApi_.load(std::memory_order_relaxed),
                         speakerSharingMode_.load(std::memory_order_relaxed),
                         speakerSampleRate_.load(std::memory_order_relaxed),
                         burst,
+                        burstMult,
                         static_cast<int>(speakerStream_->getFormat()));
     return true;
 }
@@ -172,7 +306,14 @@ void OboeEngine::stopSpeaker() {
     if (toClose) {
         toClose->close();
     }
-    speakerRing_.clear();
+    // Consumer stream is fully closed and speakerDesired_ is false; acquire push lock to ensure
+    // any in-flight producer exits before clearing SPSC indices and closing the ADPF session.
+    {
+        std::lock_guard<std::mutex> pushLock(speakerPushMutex_);
+        speakerRing_.clear();
+        closeAdpfSession();
+    }
+    speakerResetRequested_.store(false, std::memory_order_release);
     resetSpeakerPlaybackState();
 }
 
@@ -181,6 +322,7 @@ void OboeEngine::pushSpeakerPcm(const uint8_t* data,
                                 bool is24Bit,
                                 bool isStereo) {
     if (!data || lengthBytes <= 0) return;
+    if (!speakerDesired_.load(std::memory_order_acquire)) return;
 
     const int32_t bytesPerSample = is24Bit ? 3 : 2;
     const int32_t channels = isStereo ? 2 : 1;
@@ -188,30 +330,86 @@ void OboeEngine::pushSpeakerPcm(const uint8_t* data,
     const int32_t totalFrames = lengthBytes / bytesPerFrame;
     if (totalFrames <= 0) return;
 
+    std::lock_guard<std::mutex> pushLock(speakerPushMutex_);
+    // Re-check under speakerPushMutex_ so stopSpeaker() cannot race with a queued producer.
+    if (!speakerDesired_.load(std::memory_order_acquire)) return;
+
+    // Create Android 13+/16 ADPF session lazily off the real-time audio thread once RT TID is known.
+    if (!adpfSessionAttempted_.load(std::memory_order_relaxed) &&
+        adpfTid_.load(std::memory_order_acquire) > 0) {
+        ensureAdpfSessionCreated();
+    }
+
     constexpr int32_t kScratchFrames = 256;
     StereoFrame scratch[kScratchFrames];
 
     int32_t offsetFrames = 0;
-    while (offsetFrames < totalFrames) {
-        const int32_t batch = std::min(totalFrames - offsetFrames, kScratchFrames);
-        for (int32_t i = 0; i < batch; ++i) {
-            const uint8_t* p = data + (offsetFrames + i) * bytesPerFrame;
-            if (is24Bit) {
-                const float l = static_cast<float>(readLeI24(p)) * kInvI24;
-                const float r = isStereo ? (static_cast<float>(readLeI24(p + 3)) * kInvI24) : l;
-                scratch[i] = {l, r};
-            } else {
-                const float l = static_cast<float>(readLeI16(p)) * kInvI16;
-                const float r = isStereo ? (static_cast<float>(readLeI16(p + 2)) * kInvI16) : l;
-                scratch[i] = {l, r};
+    if (!is24Bit && isStereo) {
+        // Hot path: 16-bit stereo PCM (4 bytes/frame), hoisted for clean NEON auto-vectorization.
+        while (offsetFrames < totalFrames) {
+            const int32_t batch = std::min(totalFrames - offsetFrames, kScratchFrames);
+            const uint8_t* p = data + offsetFrames * 4;
+            for (int32_t i = 0; i < batch; ++i) {
+                scratch[i].l = static_cast<float>(readLeI16(p)) * kInvI16;
+                scratch[i].r = static_cast<float>(readLeI16(p + 2)) * kInvI16;
+                p += 4;
             }
+            const size_t pushed = speakerRing_.push(scratch, static_cast<size_t>(batch));
+            if (pushed < static_cast<size_t>(batch)) {
+                speakerOverruns_.fetch_add(1, std::memory_order_relaxed);
+            }
+            offsetFrames += batch;
         }
-
-        const size_t pushed = speakerRing_.push(scratch, static_cast<size_t>(batch));
-        if (pushed < static_cast<size_t>(batch)) {
-            speakerOverruns_.fetch_add(1, std::memory_order_relaxed);
+    } else if (is24Bit && isStereo) {
+        // 24-bit stereo PCM (6 bytes/frame)
+        while (offsetFrames < totalFrames) {
+            const int32_t batch = std::min(totalFrames - offsetFrames, kScratchFrames);
+            const uint8_t* p = data + offsetFrames * 6;
+            for (int32_t i = 0; i < batch; ++i) {
+                scratch[i].l = static_cast<float>(readLeI24(p)) * kInvI24;
+                scratch[i].r = static_cast<float>(readLeI24(p + 3)) * kInvI24;
+                p += 6;
+            }
+            const size_t pushed = speakerRing_.push(scratch, static_cast<size_t>(batch));
+            if (pushed < static_cast<size_t>(batch)) {
+                speakerOverruns_.fetch_add(1, std::memory_order_relaxed);
+            }
+            offsetFrames += batch;
         }
-        offsetFrames += batch;
+    } else if (!is24Bit) {
+        // 16-bit mono PCM (2 bytes/frame)
+        while (offsetFrames < totalFrames) {
+            const int32_t batch = std::min(totalFrames - offsetFrames, kScratchFrames);
+            const uint8_t* p = data + offsetFrames * 2;
+            for (int32_t i = 0; i < batch; ++i) {
+                const float s = static_cast<float>(readLeI16(p)) * kInvI16;
+                scratch[i].l = s;
+                scratch[i].r = s;
+                p += 2;
+            }
+            const size_t pushed = speakerRing_.push(scratch, static_cast<size_t>(batch));
+            if (pushed < static_cast<size_t>(batch)) {
+                speakerOverruns_.fetch_add(1, std::memory_order_relaxed);
+            }
+            offsetFrames += batch;
+        }
+    } else {
+        // 24-bit mono PCM (3 bytes/frame)
+        while (offsetFrames < totalFrames) {
+            const int32_t batch = std::min(totalFrames - offsetFrames, kScratchFrames);
+            const uint8_t* p = data + offsetFrames * 3;
+            for (int32_t i = 0; i < batch; ++i) {
+                const float s = static_cast<float>(readLeI24(p)) * kInvI24;
+                scratch[i].l = s;
+                scratch[i].r = s;
+                p += 3;
+            }
+            const size_t pushed = speakerRing_.push(scratch, static_cast<size_t>(batch));
+            if (pushed < static_cast<size_t>(batch)) {
+                speakerOverruns_.fetch_add(1, std::memory_order_relaxed);
+            }
+            offsetFrames += batch;
+        }
     }
 }
 
@@ -220,7 +418,20 @@ void OboeEngine::setSpeakerGain(float gain) {
 }
 
 void OboeEngine::setTargetBufferMs(float targetMs) {
-    targetBufferMs_.store(std::clamp(targetMs, 2.0f, 80.0f), std::memory_order_relaxed);
+    const float clamped = std::clamp(targetMs, 2.0f, 80.0f);
+    targetBufferMs_.store(clamped, std::memory_order_relaxed);
+    if (clamped > 14.0f && speakerBurstMultiplier_.load(std::memory_order_relaxed) == 2) {
+        std::lock_guard<std::mutex> lock(speakerMutex_);
+        if (speakerStream_ && speakerBurstMultiplier_.load(std::memory_order_relaxed) == 2) {
+            const int32_t burst = std::max(speakerStream_->getFramesPerBurst(), 64);
+            const int32_t expanded =
+                std::min(burst * 3, speakerStream_->getBufferCapacityInFrames());
+            if (expanded > 0) {
+                speakerStream_->setBufferSizeInFrames(expanded);
+            }
+            speakerBurstMultiplier_.store(3, std::memory_order_relaxed);
+        }
+    }
 }
 
 bool OboeEngine::openMicLocked(int32_t channels) {
@@ -288,7 +499,12 @@ bool OboeEngine::openMicLocked(int32_t channels) {
     }
 
     micChannels_.store(stream->getChannelCount(), std::memory_order_relaxed);
-    micRing_.clear();
+    // Stream is not started yet (producer inactive); guard against concurrent consumer reads.
+    {
+        std::lock_guard<std::mutex> consumerLock(micConsumerMutex_);
+        micRing_.clear();
+        micResetRequested_.store(false, std::memory_order_release);
+    }
 
     const oboe::Result startRes = stream->requestStart();
     if (startRes != oboe::Result::OK) {
@@ -321,6 +537,8 @@ bool OboeEngine::startMic(int32_t channels) {
 
 void OboeEngine::stopMic() {
     micDesired_.store(false, std::memory_order_release);
+    micResetRequested_.store(true, std::memory_order_release);
+    wakeMicWaiters();
     std::shared_ptr<oboe::AudioStream> toClose;
     {
         std::lock_guard<std::mutex> lock(micMutex_);
@@ -329,11 +547,22 @@ void OboeEngine::stopMic() {
     if (toClose) {
         toClose->close();
     }
-    micRing_.clear();
+    // Wake any waiter that raced with stopMic, then safely clear while producer is stopped
+    // and consumer is serialized by micConsumerMutex_.
+    wakeMicWaiters();
+    {
+        std::lock_guard<std::mutex> consumerLock(micConsumerMutex_);
+        micRing_.clear();
+        micResetRequested_.store(false, std::memory_order_release);
+    }
 }
 
 int32_t OboeEngine::readMicPcm(int16_t* dst, int32_t framesRequested) {
     if (!dst || framesRequested <= 0) return 0;
+    std::lock_guard<std::mutex> consumerLock(micConsumerMutex_);
+    if (micResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+        micRing_.discard(micRing_.availableRead());
+    }
     const int32_t ch = std::max(micChannels_.load(std::memory_order_relaxed), 1);
     const size_t samplesNeeded = static_cast<size_t>(framesRequested) * static_cast<size_t>(ch);
     if (micRing_.availableRead() < samplesNeeded) {
@@ -341,6 +570,59 @@ int32_t OboeEngine::readMicPcm(int16_t* dst, int32_t framesRequested) {
     }
     const size_t popped = micRing_.pop(dst, samplesNeeded);
     return static_cast<int32_t>(popped / static_cast<size_t>(ch));
+}
+
+int32_t OboeEngine::waitAndReadMicPcm(int16_t* dst,
+                                      int32_t maxFrames,
+                                      int32_t timeoutMs,
+                                      int32_t* outChannels) {
+    if (!dst || maxFrames <= 0) return 0;
+
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::clamp(timeoutMs, 1, 1000));
+
+    while (true) {
+        int32_t ch = 1;
+        size_t samplesNeeded = 0;
+        {
+            std::lock_guard<std::mutex> consumerLock(micConsumerMutex_);
+            if (micResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+                micRing_.discard(micRing_.availableRead());
+            }
+            ch = std::max(micChannels_.load(std::memory_order_relaxed), 1);
+            samplesNeeded = static_cast<size_t>(maxFrames) * static_cast<size_t>(ch);
+            if (micRing_.availableRead() >= samplesNeeded) {
+                const size_t popped = micRing_.pop(dst, samplesNeeded);
+                if (outChannels) *outChannels = ch;
+                return static_cast<int32_t>(popped / static_cast<size_t>(ch));
+            }
+        }
+
+        if (!micDesired_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return 0;
+        }
+
+        std::unique_lock<std::mutex> lk(micWaitMu_);
+        micWaitSamplesNeeded_.store(samplesNeeded, std::memory_order_relaxed);
+        micWakeNeeded_.store(true, std::memory_order_seq_cst);
+
+        if (!micDesired_.load(std::memory_order_acquire)) {
+            micWakeNeeded_.store(false, std::memory_order_relaxed);
+            return 0;
+        }
+        if (micRing_.availableRead() >= samplesNeeded) {
+            micWakeNeeded_.store(false, std::memory_order_relaxed);
+            continue;
+        }
+
+        const auto remaining = deadline - now;
+        micWaitCv_.wait_for(lk, remaining);
+        micWakeNeeded_.store(false, std::memory_order_relaxed);
+    }
 }
 
 void OboeEngine::setMicGain(float gain) {
@@ -399,6 +681,16 @@ oboe::DataCallbackResult OboeEngine::SpeakerDataCallback::onAudioReady(
         return oboe::DataCallbackResult::Continue;
     }
 
+    const int64_t cbStartNs = monotonicNowNs();
+    if (engine_.adpfTid_.load(std::memory_order_relaxed) == 0) {
+        engine_.adpfTid_.store(static_cast<int32_t>(gettid()), std::memory_order_release);
+    }
+
+    if (engine_.speakerResetRequested_.exchange(false, std::memory_order_acq_rel)) {
+        engine_.speakerRing_.discard(engine_.speakerRing_.availableRead());
+        engine_.resetSpeakerPlaybackState();
+    }
+
     const int32_t sr = std::max(stream->getSampleRate(), 8000);
     const bool isFloat = (stream->getFormat() == oboe::AudioFormat::Float);
     float* outFloat = isFloat ? static_cast<float*>(audioData) : nullptr;
@@ -418,20 +710,23 @@ oboe::DataCallbackResult OboeEngine::SpeakerDataCallback::onAudioReady(
         engine_.speakerRing_.discard(toDrop);
         engine_.speakerOverruns_.fetch_add(1, std::memory_order_relaxed);
         engine_.primed_ = false;
+        engine_.speakerPrimedTelemetry_.store(false, std::memory_order_relaxed);
         engine_.fracPos_ = 0.0;
         avail = engine_.speakerRing_.availableRead();
     }
 
     if (!engine_.primed_) {
         const size_t primeThreshold = std::max<size_t>(2, static_cast<size_t>(targetFrames));
-        if (avail >= primeThreshold &&
-            engine_.speakerRing_.pop(&engine_.prevFrame_, 1) == 1 &&
-            engine_.speakerRing_.pop(&engine_.curFrame_, 1) == 1) {
+        StereoFrame initFrames[2];
+        if (avail >= primeThreshold && engine_.speakerRing_.pop(initFrames, 2) == 2) {
+            engine_.prevFrame_ = initFrames[0];
+            engine_.curFrame_ = initFrames[1];
             engine_.primed_ = true;
             engine_.speakerPrimedTelemetry_.store(true, std::memory_order_relaxed);
             engine_.fracPos_ = 0.0;
             engine_.ewmaFillFrames_ = static_cast<double>(avail);
             engine_.fadeInFrames_ = kFadeInLength;
+            avail -= 2;
         }
     }
 
@@ -450,66 +745,289 @@ oboe::DataCallbackResult OboeEngine::SpeakerDataCallback::onAudioReady(
         } else if (error < -deadband) {
             const double norm = std::min((-error - deadband) / (5.0 * deadband), 1.0);
             step = 1.0 - (kMaxDriftCorrection * norm);
+        } else if (std::fabs(engine_.fracPos_) < 1e-6) {
+            engine_.fracPos_ = 0.0;
         }
     }
 
-    const float targetGain = engine_.speakerGain_.load(std::memory_order_relaxed);
+    const float targetGain = flushDenormal(engine_.speakerGain_.load(std::memory_order_relaxed));
     bool underrunLogged = false;
 
-    for (int32_t i = 0; i < numFrames; ++i) {
-        float l = 0.0f;
-        float r = 0.0f;
+    // Single batch-pop per callback chunk into stack buffer (reduces atomic barriers ~192x).
+    constexpr int32_t kBatchBufSize = 1024;
+    constexpr int32_t kMaxChunkFrames = 1000;
+    StereoFrame batch[kBatchBufSize];
 
-        if (engine_.primed_) {
-            const float t = static_cast<float>(engine_.fracPos_);
-            l = engine_.prevFrame_.l + (engine_.curFrame_.l - engine_.prevFrame_.l) * t;
-            r = engine_.prevFrame_.r + (engine_.curFrame_.r - engine_.prevFrame_.r) * t;
+    int32_t outOffset = 0;
+    while (outOffset < numFrames) {
+        const int32_t n = std::min(numFrames - outOffset, kMaxChunkFrames);
 
-            if (engine_.fadeInFrames_ > 0) {
-                const float ramp = static_cast<float>(kFadeInLength - engine_.fadeInFrames_ + 1) /
-                                   static_cast<float>(kFadeInLength);
-                l = engine_.lastOutL_ * (1.0f - ramp) + l * ramp;
-                r = engine_.lastOutR_ * (1.0f - ramp) + r * ramp;
-                --engine_.fadeInFrames_;
-            }
-
-            engine_.currentGain_ += 0.01f * (targetGain - engine_.currentGain_);
-            l = std::clamp(l * engine_.currentGain_, -1.0f, 1.0f);
-            r = std::clamp(r * engine_.currentGain_, -1.0f, 1.0f);
-
-            engine_.fracPos_ += step;
-            while (engine_.fracPos_ >= 1.0) {
-                engine_.fracPos_ -= 1.0;
-                engine_.prevFrame_ = engine_.curFrame_;
-                if (engine_.speakerRing_.pop(&engine_.curFrame_, 1) == 0) {
-                    engine_.curFrame_ = {0.0f, 0.0f};
-                    engine_.primed_ = false;
-                    engine_.speakerPrimedTelemetry_.store(false, std::memory_order_relaxed);
-                    engine_.fracPos_ = 0.0;
-                    if (!underrunLogged) {
-                        engine_.speakerUnderruns_.fetch_add(1, std::memory_order_relaxed);
-                        underrunLogged = true;
-                    }
-                    break;
+        if (!engine_.primed_) {
+            // Gentle ~2 ms exponential decay on underrun prevents sharp pops; flush denormals to 0.
+            float lastL = flushDenormal(engine_.lastOutL_);
+            float lastR = flushDenormal(engine_.lastOutR_);
+            int32_t i = 0;
+            if (isFloat) {
+                float* dst = outFloat + outOffset * 2;
+                while (i < n && (lastL != 0.0f || lastR != 0.0f)) {
+                    lastL = flushDenormal(lastL * 0.96f);
+                    lastR = flushDenormal(lastR * 0.96f);
+                    dst[i * 2] = lastL;
+                    dst[i * 2 + 1] = lastR;
+                    ++i;
+                }
+                if (i < n) {
+                    std::memset(dst + i * 2, 0, static_cast<size_t>(n - i) * 2 * sizeof(float));
+                }
+            } else {
+                int16_t* dst = outI16 + outOffset * 2;
+                while (i < n && (lastL != 0.0f || lastR != 0.0f)) {
+                    lastL = flushDenormal(lastL * 0.96f);
+                    lastR = flushDenormal(lastR * 0.96f);
+                    dst[i * 2] = static_cast<int16_t>(std::lrintf(lastL * 32767.0f));
+                    dst[i * 2 + 1] = static_cast<int16_t>(std::lrintf(lastR * 32767.0f));
+                    ++i;
+                }
+                if (i < n) {
+                    std::memset(dst + i * 2, 0, static_cast<size_t>(n - i) * 2 * sizeof(int16_t));
                 }
             }
-        } else {
-            // Gentle ~2 ms exponential decay on underrun prevents sharp "3.5 mm jack" pops.
-            engine_.lastOutL_ *= 0.96f;
-            engine_.lastOutR_ *= 0.96f;
-            l = engine_.lastOutL_;
-            r = engine_.lastOutR_;
+            engine_.lastOutL_ = lastL;
+            engine_.lastOutR_ = lastR;
+            outOffset += n;
+            continue;
         }
 
-        engine_.lastOutL_ = l;
-        engine_.lastOutR_ = r;
+        // Fast steady-state path: unity step, zero fractional phase, no fade-in -> single batch pop + NEON loop.
+        if (step == 1.0 && engine_.fracPos_ == 0.0 && engine_.fadeInFrames_ == 0) {
+            batch[0] = engine_.prevFrame_;
+            batch[1] = engine_.curFrame_;
+            const size_t needed = static_cast<size_t>(n);
+            const size_t popped = engine_.speakerRing_.pop(&batch[2], needed);
 
-        if (outFloat) {
-            outFloat[i * 2] = l;
-            outFloat[i * 2 + 1] = r;
-        } else {
-            outI16[i * 2] = static_cast<int16_t>(std::lrintf(l * 32767.0f));
-            outI16[i * 2 + 1] = static_cast<int16_t>(std::lrintf(r * 32767.0f));
+            if (popped == needed) {
+                const bool gainStable = std::fabs(targetGain - engine_.currentGain_) < 1e-5f;
+                if (gainStable) {
+                    const float g = targetGain;
+                    engine_.currentGain_ = g;
+                    const StereoFrame* __restrict src = batch;
+                    if (isFloat) {
+                        float* __restrict dst = outFloat + outOffset * 2;
+                        for (int32_t i = 0; i < n; ++i) {
+                            dst[i * 2] = std::clamp(src[i].l * g, -1.0f, 1.0f);
+                            dst[i * 2 + 1] = std::clamp(src[i].r * g, -1.0f, 1.0f);
+                        }
+                        engine_.lastOutL_ = flushDenormal(dst[(n - 1) * 2]);
+                        engine_.lastOutR_ = flushDenormal(dst[(n - 1) * 2 + 1]);
+                    } else {
+                        int16_t* __restrict dst = outI16 + outOffset * 2;
+                        for (int32_t i = 0; i < n; ++i) {
+                            const float l = std::clamp(src[i].l * g, -1.0f, 1.0f);
+                            const float r = std::clamp(src[i].r * g, -1.0f, 1.0f);
+                            dst[i * 2] = static_cast<int16_t>(std::lrintf(l * 32767.0f));
+                            dst[i * 2 + 1] = static_cast<int16_t>(std::lrintf(r * 32767.0f));
+                        }
+                        engine_.lastOutL_ = flushDenormal(std::clamp(src[n - 1].l * g, -1.0f, 1.0f));
+                        engine_.lastOutR_ = flushDenormal(std::clamp(src[n - 1].r * g, -1.0f, 1.0f));
+                    }
+                } else {
+                    float g = engine_.currentGain_;
+                    float lastL = engine_.lastOutL_;
+                    float lastR = engine_.lastOutR_;
+                    if (isFloat) {
+                        float* __restrict dst = outFloat + outOffset * 2;
+                        for (int32_t i = 0; i < n; ++i) {
+                            g += 0.01f * (targetGain - g);
+                            lastL = std::clamp(batch[i].l * g, -1.0f, 1.0f);
+                            lastR = std::clamp(batch[i].r * g, -1.0f, 1.0f);
+                            dst[i * 2] = lastL;
+                            dst[i * 2 + 1] = lastR;
+                        }
+                    } else {
+                        int16_t* __restrict dst = outI16 + outOffset * 2;
+                        for (int32_t i = 0; i < n; ++i) {
+                            g += 0.01f * (targetGain - g);
+                            lastL = std::clamp(batch[i].l * g, -1.0f, 1.0f);
+                            lastR = std::clamp(batch[i].r * g, -1.0f, 1.0f);
+                            dst[i * 2] = static_cast<int16_t>(std::lrintf(lastL * 32767.0f));
+                            dst[i * 2 + 1] = static_cast<int16_t>(std::lrintf(lastR * 32767.0f));
+                        }
+                    }
+                    engine_.currentGain_ = flushDenormal(g);
+                    engine_.lastOutL_ = flushDenormal(lastL);
+                    engine_.lastOutR_ = flushDenormal(lastR);
+                }
+
+                engine_.prevFrame_ = batch[n];
+                engine_.curFrame_ = batch[n + 1];
+                outOffset += n;
+                continue;
+            }
+
+            // Partial pop (underrun within this chunk): render available frames then decay smoothly.
+            const int32_t availOut = static_cast<int32_t>(popped) + 1;  // batch[0..popped]
+            float g = engine_.currentGain_;
+            float lastL = engine_.lastOutL_;
+            float lastR = engine_.lastOutR_;
+            for (int32_t i = 0; i < n; ++i) {
+                if (i < availOut) {
+                    g += 0.01f * (targetGain - g);
+                    lastL = std::clamp(batch[i].l * g, -1.0f, 1.0f);
+                    lastR = std::clamp(batch[i].r * g, -1.0f, 1.0f);
+                } else {
+                    lastL = flushDenormal(lastL * 0.96f);
+                    lastR = flushDenormal(lastR * 0.96f);
+                }
+                if (isFloat) {
+                    outFloat[(outOffset + i) * 2] = lastL;
+                    outFloat[(outOffset + i) * 2 + 1] = lastR;
+                } else {
+                    outI16[(outOffset + i) * 2] = static_cast<int16_t>(std::lrintf(lastL * 32767.0f));
+                    outI16[(outOffset + i) * 2 + 1] = static_cast<int16_t>(std::lrintf(lastR * 32767.0f));
+                }
+            }
+            engine_.prevFrame_ = batch[popped + 1];
+            engine_.curFrame_ = {0.0f, 0.0f};
+            engine_.primed_ = false;
+            engine_.speakerPrimedTelemetry_.store(false, std::memory_order_relaxed);
+            engine_.fracPos_ = 0.0;
+            engine_.currentGain_ = flushDenormal(g);
+            engine_.lastOutL_ = flushDenormal(lastL);
+            engine_.lastOutR_ = flushDenormal(lastR);
+            if (!underrunLogged) {
+                engine_.speakerUnderruns_.fetch_add(1, std::memory_order_relaxed);
+                underrunLogged = true;
+            }
+            outOffset += n;
+            continue;
+        }
+
+        // General path: EWMA drift micro-resampling and/or anti-pop fade-in, still using ONE batch pop.
+        double simFrac = engine_.fracPos_;
+        size_t exactAdvances = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            simFrac += step;
+            while (simFrac >= 1.0) {
+                simFrac -= 1.0;
+                ++exactAdvances;
+            }
+        }
+
+        batch[0] = engine_.prevFrame_;
+        batch[1] = engine_.curFrame_;
+        const size_t popped = (exactAdvances > 0)
+                                  ? engine_.speakerRing_.pop(&batch[2], exactAdvances)
+                                  : 0;
+        const size_t totalValid = 2 + popped;
+        size_t cursor = 0;
+
+        float g = engine_.currentGain_;
+        float lastL = engine_.lastOutL_;
+        float lastR = engine_.lastOutR_;
+
+        for (int32_t i = 0; i < n; ++i) {
+            float l = 0.0f;
+            float r = 0.0f;
+
+            if (engine_.primed_) {
+                const float t = static_cast<float>(engine_.fracPos_);
+                const StereoFrame& f0 = batch[cursor];
+                const StereoFrame& f1 = batch[cursor + 1];
+                l = f0.l + (f1.l - f0.l) * t;
+                r = f0.r + (f1.r - f0.r) * t;
+
+                if (engine_.fadeInFrames_ > 0) {
+                    const float ramp = static_cast<float>(kFadeInLength - engine_.fadeInFrames_ + 1) /
+                                       static_cast<float>(kFadeInLength);
+                    l = lastL * (1.0f - ramp) + l * ramp;
+                    r = lastR * (1.0f - ramp) + r * ramp;
+                    --engine_.fadeInFrames_;
+                }
+
+                g += 0.01f * (targetGain - g);
+                l = std::clamp(l * g, -1.0f, 1.0f);
+                r = std::clamp(r * g, -1.0f, 1.0f);
+
+                engine_.fracPos_ += step;
+                while (engine_.fracPos_ >= 1.0) {
+                    engine_.fracPos_ -= 1.0;
+                    ++cursor;
+                    if (cursor + 1 >= totalValid) {
+                        engine_.prevFrame_ = batch[cursor];
+                        engine_.curFrame_ = {0.0f, 0.0f};
+                        engine_.primed_ = false;
+                        engine_.speakerPrimedTelemetry_.store(false, std::memory_order_relaxed);
+                        engine_.fracPos_ = 0.0;
+                        if (!underrunLogged) {
+                            engine_.speakerUnderruns_.fetch_add(1, std::memory_order_relaxed);
+                            underrunLogged = true;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                lastL = flushDenormal(lastL * 0.96f);
+                lastR = flushDenormal(lastR * 0.96f);
+                l = lastL;
+                r = lastR;
+            }
+
+            lastL = flushDenormal(l);
+            lastR = flushDenormal(r);
+
+            if (isFloat) {
+                outFloat[(outOffset + i) * 2] = lastL;
+                outFloat[(outOffset + i) * 2 + 1] = lastR;
+            } else {
+                outI16[(outOffset + i) * 2] = static_cast<int16_t>(std::lrintf(lastL * 32767.0f));
+                outI16[(outOffset + i) * 2 + 1] = static_cast<int16_t>(std::lrintf(lastR * 32767.0f));
+            }
+        }
+
+        if (engine_.primed_) {
+            engine_.prevFrame_ = batch[cursor];
+            engine_.curFrame_ = batch[cursor + 1];
+        }
+        engine_.currentGain_ = flushDenormal(g);
+        engine_.lastOutL_ = lastL;
+        engine_.lastOutR_ = lastR;
+        outOffset += n;
+    }
+
+    // Adaptive Hardware DMA Burst Sizing: automatically expand 2x -> 3x burst on any underrun.
+    if (engine_.speakerBurstMultiplier_.load(std::memory_order_relaxed) == 2) {
+        bool needExpand = underrunLogged;
+        if (!needExpand && (engine_.adpfCallbackCount_ & 15) == 0) {
+            const auto xrunRes = stream->getXRunCount();
+            if (xrunRes && xrunRes.value() > engine_.initialStreamXRuns_) {
+                needExpand = true;
+            }
+        }
+        if (needExpand) {
+            const int32_t burst = std::max(stream->getFramesPerBurst(), 64);
+            const int32_t expanded = std::min(burst * 3, stream->getBufferCapacityInFrames());
+            if (expanded > 0) {
+                stream->setBufferSizeInFrames(expanded);
+            }
+            engine_.speakerBurstMultiplier_.store(3, std::memory_order_relaxed);
+        }
+    }
+
+    // Android 13+/16 ADPF: report peak callback work duration every ~64 callbacks (~256 ms).
+    const int64_t workNs = std::max<int64_t>(monotonicNowNs() - cbStartNs, 1000LL);
+    if (workNs > engine_.adpfMaxWorkNs_) {
+        engine_.adpfMaxWorkNs_ = workNs;
+    }
+    if (++engine_.adpfCallbackCount_ >= kAdpfReportCadence) {
+        engine_.adpfCallbackCount_ = 0;
+        const int64_t reportNs = std::clamp<int64_t>(engine_.adpfMaxWorkNs_, 1000LL, 50'000'000LL);
+        engine_.adpfMaxWorkNs_ = 0;
+        if (APerformanceHintSession* session =
+                engine_.adpfSession_.load(std::memory_order_acquire)) {
+            const auto& api = AdpfApi::instance();
+            if (api.reportActualWorkDuration) {
+                api.reportActualWorkDuration(session, reportNs);
+            }
         }
     }
 
@@ -590,6 +1108,19 @@ oboe::DataCallbackResult OboeEngine::MicDataCallback::onAudioReady(
                 break;
             }
             idx += n;
+        }
+    }
+
+    // Lock-free wake of event-driven mic consumer when a full packet is available.
+    // On Android Bionic, notify_one() without locking micWaitMu_ is a non-blocking futex wake.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (engine_.micWakeNeeded_.load(std::memory_order_relaxed)) {
+        const size_t needed = engine_.micWaitSamplesNeeded_.load(std::memory_order_relaxed);
+        const size_t threshold = (needed > 0)
+                                     ? needed
+                                     : static_cast<size_t>(kMicPacketFrames) * static_cast<size_t>(ch);
+        if (engine_.micRing_.availableRead() >= threshold) {
+            engine_.micWaitCv_.notify_one();
         }
     }
 

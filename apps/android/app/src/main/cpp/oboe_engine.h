@@ -3,11 +3,15 @@
 #include <oboe/Oboe.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 
 #include "ring_buffer.h"
+
+struct APerformanceHintManager;
+struct APerformanceHintSession;
 
 namespace nectada {
 
@@ -19,6 +23,7 @@ struct StereoFrame {
 class OboeEngine {
 public:
     static constexpr int32_t kTargetSampleRate = 48000;
+    static constexpr int32_t kMicPacketFrames = 192;
     // 16384 stereo frames @ 48 kHz = ~341 ms max buffer headroom (128 KB).
     static constexpr size_t kSpeakerRingFrames = 16384;
     // 32768 int16 samples @ 48 kHz = ~682 ms mono / ~341 ms stereo (64 KB).
@@ -41,6 +46,10 @@ public:
     bool startMic(int32_t channels);
     void stopMic();
     int32_t readMicPcm(int16_t* dst, int32_t framesRequested);
+    int32_t waitAndReadMicPcm(int16_t* dst,
+                              int32_t maxFrames,
+                              int32_t timeoutMs,
+                              int32_t* outChannels = nullptr);
     void setMicGain(float gain);
 
     // Telemetry & hardware capabilities
@@ -94,6 +103,9 @@ private:
     bool openSpeakerLocked(float targetBufferMs);
     bool openMicLocked(int32_t channels);
     void resetSpeakerPlaybackState();
+    void wakeMicWaiters();
+    void ensureAdpfSessionCreated();
+    void closeAdpfSession();
 
     // Lock-free SPSC buffers (owned solely by producer/consumer threads)
     SpscRingBuffer<StereoFrame, kSpeakerRingFrames> speakerRing_;
@@ -122,18 +134,38 @@ private:
     std::atomic<bool> speakerDesired_{false};
     std::atomic<bool> micDesired_{false};
     std::atomic<bool> speakerPrimedTelemetry_{false};
+    std::atomic<bool> speakerResetRequested_{false};
+    std::atomic<bool> micResetRequested_{false};
 
     std::atomic<int64_t> speakerUnderruns_{0};
     std::atomic<int64_t> speakerOverruns_{0};
     std::atomic<int64_t> micOverruns_{0};
 
+    // Android 13+/16 ADPF (APerformanceHintManager) session state
+    std::mutex adpfMutex_;
+    std::atomic<int32_t> adpfTid_{0};
+    std::atomic<bool> adpfSessionAttempted_{false};
+    std::atomic<APerformanceHintSession*> adpfSession_{nullptr};
+    int32_t adpfCallbackCount_{0};
+    int64_t adpfMaxWorkNs_{0};
+
+    // Adaptive hardware DMA burst sizing (2x on low-latency USB -> auto-expand to 3x on underrun)
+    std::atomic<int32_t> speakerBurstMultiplier_{3};
+    int32_t initialStreamXRuns_{0};
+
     // Stream lifecycle guards (never locked inside onAudioReady!)
     std::mutex speakerMutex_;
+    std::mutex speakerPushMutex_;  // Serializes pushSpeakerPcm() vs quiesced clear() across threads
     std::shared_ptr<oboe::AudioStream> speakerStream_;
     SpeakerDataCallback speakerDataCb_;
     SpeakerErrorCallback speakerErrorCb_;
 
     std::mutex micMutex_;
+    std::mutex micConsumerMutex_;  // Serializes consumer reads vs quiesced clear() (never locked on RT thread)
+    std::mutex micWaitMu_;
+    std::condition_variable micWaitCv_;
+    std::atomic<bool> micWakeNeeded_{false};
+    std::atomic<size_t> micWaitSamplesNeeded_{static_cast<size_t>(kMicPacketFrames)};
     std::shared_ptr<oboe::AudioStream> micStream_;
     MicDataCallback micDataCb_;
     MicErrorCallback micErrorCb_;

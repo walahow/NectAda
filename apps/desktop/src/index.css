@@ -289,3 +289,10 @@ input[type="range"].hyde-slider:disabled {
   border: 0 !important;
   white-space: nowrap !important;
 }
+
+/* Pause all CSS animations when window is unfocused or hidden (0% idle GPU work) */
+.window-inactive *,
+.window-inactive *::before,
+.window-inactive *::after {
+  animation-play-state: paused !important;
+}

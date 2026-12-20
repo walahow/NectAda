@@ -44,6 +44,9 @@ fun MainScreen(
     state: LinkUiState,
     permissions: PermissionSnapshot,
     onToggleService: () -> Unit,
+    onToggleWifiMode: (Boolean) -> Unit,
+    onRotatePin: () -> Unit,
+    onUnpairAll: () -> Unit,
     onEnterBlackout: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onRequestCameraPermission: () -> Unit,
@@ -111,7 +114,11 @@ fun MainScreen(
                         pulse = state.isLinked || state.status == LinkStatus.LISTENING
                     )
                     Text(
-                        text = state.status.label,
+                        text = if (state.status == LinkStatus.USB_LINK && state.usbVideoDedicated) {
+                            "USB · DUAL-PIPE"
+                        } else {
+                            state.status.label
+                        },
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
@@ -143,11 +150,19 @@ fun MainScreen(
                             color = NectAdaColors.InkSecondary
                         )
                         Text(
-                            text = if (state.mdnsActive) "mDNS LIVE" else "mDNS IDLE",
+                            text = when {
+                                state.usbVideoDedicated -> "DUAL-PIPE :49203"
+                                state.mdnsActive -> "mDNS LIVE"
+                                else -> "mDNS IDLE"
+                            },
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             letterSpacing = 0.8.sp,
-                            color = if (state.mdnsActive) NectAdaColors.EmeraldLive else NectAdaColors.InkMuted
+                            color = if (state.usbVideoDedicated || state.mdnsActive) {
+                                NectAdaColors.EmeraldLive
+                            } else {
+                                NectAdaColors.InkMuted
+                            }
                         )
                     }
                     HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
@@ -157,7 +172,11 @@ fun MainScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "${state.localIp}:${state.controlPort}",
+                            text = if (state.wifiModeEnabled) {
+                                "${state.localIp}:${state.controlPort}"
+                            } else {
+                                "127.0.0.1:${state.controlPort} (USB)"
+                            },
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             fontSize = 20.sp,
@@ -178,7 +197,154 @@ fun MainScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             MetaPair("HOST", state.hostName ?: "AWAITING PC")
+                            MetaPair("CRYPTO", if (state.encrypted) "AES-256-GCM" else "STANDBY")
                             MetaPair("ENGINE", state.speakerModeLabel)
+                        }
+                    }
+                }
+            }
+
+            // Security & Pairing card (Transport Mode + 6-digit Pairing PIN + Trusted PCs)
+            DraftingFrame(
+                modifier = Modifier.fillMaxWidth(),
+                cropMarkColor = if (state.encrypted) NectAdaColors.EmeraldLive else NectAdaColors.InkPrimary
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(NectAdaColors.SurfaceSubtle)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "SECURITY // E2E PAIRING",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            letterSpacing = 1.0.sp,
+                            color = NectAdaColors.InkSecondary
+                        )
+                        Text(
+                            text = "TRUSTED PCS: ${state.trustedPcCount}",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            letterSpacing = 0.8.sp,
+                            color = NectAdaColors.InkPrimary
+                        )
+                    }
+                    HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+
+                    // Transport Mode Selector (USB ONLY default vs WI-FI + USB)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .background(if (!state.wifiModeEnabled) NectAdaColors.InkPrimary else NectAdaColors.SurfaceWhite)
+                                .border(1.dp, NectAdaColors.InkPrimary)
+                                .clickable { onToggleWifiMode(false) }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "USB ONLY (SAFE)",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.8.sp,
+                                color = if (!state.wifiModeEnabled) NectAdaColors.SurfaceWhite else NectAdaColors.InkPrimary
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .background(if (state.wifiModeEnabled) NectAdaColors.InkPrimary else NectAdaColors.SurfaceWhite)
+                                .border(1.dp, NectAdaColors.InkPrimary)
+                                .clickable { onToggleWifiMode(true) }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "WI-FI + USB",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.8.sp,
+                                color = if (state.wifiModeEnabled) NectAdaColors.SurfaceWhite else NectAdaColors.InkPrimary
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+
+                    // 6-Digit Pairing PIN & Revoke Controls
+                    val formattedPin = if (state.pairingPin.length == 6) {
+                        "${state.pairingPin.substring(0, 3)} ${state.pairingPin.substring(3, 6)}"
+                    } else {
+                        state.pairingPin
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "FIRST-TIME PAIRING PIN",
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                                letterSpacing = 0.8.sp,
+                                color = NectAdaColors.InkMuted
+                            )
+                            Text(
+                                text = if (state.serviceRunning) formattedPin else "START SERVICE",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Black,
+                                fontSize = if (state.serviceRunning) 20.sp else 12.sp,
+                                letterSpacing = 2.0.sp,
+                                color = NectAdaColors.InkPrimary
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (state.serviceRunning) {
+                                Box(
+                                    modifier = Modifier
+                                        .border(1.dp, NectAdaColors.InkPrimary)
+                                        .clickable(onClick = onRotatePin)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "NEW PIN",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        color = NectAdaColors.InkPrimary
+                                    )
+                                }
+                            }
+                            if (state.trustedPcCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .border(1.dp, NectAdaColors.RedAlert)
+                                        .clickable(onClick = onUnpairAll)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "UNPAIR",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 10.sp,
+                                        color = NectAdaColors.RedAlert
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -240,17 +406,39 @@ fun MainScreen(
             // Telemetry 2x2 HUD
             DraftingFrame(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    Text(
-                        text = "TELEMETRY · 500 MS",
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(NectAdaColors.SurfaceSubtle)
                             .padding(horizontal = 14.dp, vertical = 8.dp),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                        letterSpacing = 1.0.sp,
-                        color = NectAdaColors.InkSecondary
-                    )
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "TELEMETRY · 500 MS",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            letterSpacing = 1.0.sp,
+                            color = NectAdaColors.InkSecondary
+                        )
+                        if (state.thermalStatusLabel == "WARM" || state.thermalStatusLabel == "THROTTLE") {
+                            val isThrottle = state.thermalStatusLabel == "THROTTLE"
+                            val badgeColor = if (isThrottle) NectAdaColors.RedAlert else NectAdaColors.AmberWarn
+                            val badgeBg = if (isThrottle) NectAdaColors.RedTint else NectAdaColors.AmberTint
+                            Text(
+                                text = "THERMAL · ${state.thermalStatusLabel}",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 9.sp,
+                                letterSpacing = 0.8.sp,
+                                color = badgeColor,
+                                modifier = Modifier
+                                    .background(badgeBg)
+                                    .border(1.dp, badgeColor)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
 
                     Row(modifier = Modifier.fillMaxWidth()) {
@@ -279,7 +467,11 @@ fun MainScreen(
                         TelemetryCell(
                             label = "BATTERY",
                             value = "${state.batteryPct}%",
-                            sub = if (state.batteryPct < 20) "LOW CHARGE" else "NOMINAL",
+                            sub = when {
+                                state.batteryPct < 20 -> "LOW CHARGE"
+                                !state.batteryOptIgnored -> "OPT RESTRICTED"
+                                else -> "NOMINAL"
+                            },
                             valueColor = if (state.batteryPct < 20) NectAdaColors.RedAlert else NectAdaColors.InkPrimary,
                             modifier = Modifier.weight(1f)
                         )
@@ -289,12 +481,39 @@ fun MainScreen(
                                 .height(74.dp)
                                 .background(NectAdaColors.BorderHairline)
                         )
+                        val isThrottle = state.thermalStatusLabel == "THROTTLE"
+                        val isWarm = state.thermalStatusLabel == "WARM" || state.tempC >= 42f
                         TelemetryCell(
                             label = "TEMP",
                             value = String.format(Locale.US, "%.1f °C", state.tempC),
-                            sub = if (state.tempC >= 42f) "WARM" else "COOL",
-                            valueColor = if (state.tempC >= 42f) NectAdaColors.AmberWarn else NectAdaColors.InkPrimary,
+                            sub = when {
+                                isThrottle -> "THROTTLE · 6M CAP"
+                                isWarm -> "WARM · 12M CAP"
+                                else -> state.thermalStatusLabel
+                            },
+                            valueColor = when {
+                                isThrottle -> NectAdaColors.RedAlert
+                                isWarm -> NectAdaColors.AmberWarn
+                                else -> NectAdaColors.InkPrimary
+                            },
                             modifier = Modifier.weight(1f)
+                        )
+                    }
+                    if (state.bypassChargingHint) {
+                        HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+                        Text(
+                            text = "TIP: ENABLE XOS BYPASS CHARGING TO CUT USB HEAT",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(NectAdaColors.SurfaceSubtle)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 9.sp,
+                            letterSpacing = 0.6.sp,
+                            color = NectAdaColors.InkSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -407,7 +626,7 @@ fun MainScreen(
             val keyLl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "ON" else "STD"
             val fgs34 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) "TYPED" else "COMPAT"
             Text(
-                text = "WIFI-LL:$wifiLl · KEY-LL:$keyLl · FGS:$fgs34 · USB :49201 · UDP :49201/49202",
+                text = "WIFI-LL:$wifiLl · KEY-LL:$keyLl · FGS:$fgs34 · USB :49201/49203 · UDP :49201/49202",
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.sp,
                 letterSpacing = 0.5.sp,

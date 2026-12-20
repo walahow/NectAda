@@ -22,6 +22,10 @@ data class LinkUiState(
     val status: LinkStatus = LinkStatus.IDLE,
     val localIp: String = "0.0.0.0",
     val controlPort: Int = NectAdaProto.CONTROL_PORT,
+    val wifiModeEnabled: Boolean = false, // Safe default: USB ONLY (127.0.0.1, no Wi-Fi/mDNS exposure)
+    val encrypted: Boolean = false,
+    val pairingPin: String = "------",
+    val trustedPcCount: Int = 0,
     val mdnsActive: Boolean = false,
     val hostName: String? = null,
     val speakerEnabled: Boolean = false,
@@ -36,9 +40,13 @@ data class LinkUiState(
     val overruns: Long = 0L,
     val batteryPct: Int = 100,
     val tempC: Float = 0.0f,
+    val thermalStatusLabel: String = "COOL",
+    val usbVideoDedicated: Boolean = false,
+    val bypassChargingHint: Boolean = false,
+    val batteryOptIgnored: Boolean = true,
     val oledBlackout: Boolean = false,
     val lastImpulseProbeId: Long? = null,
-    val statusDetail: String = "Ready"
+    val statusDetail: String = "Ready (USB-Only Safe Mode)"
 ) {
     val isLinked: Boolean
         get() = status == LinkStatus.USB_LINK || status == LinkStatus.WIFI_LINK

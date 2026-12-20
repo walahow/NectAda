@@ -70,6 +70,16 @@ object AudioBridge {
         return nativeReadMicPcm(outBytes, framesRequested)
     }
 
+    fun waitAndReadMicPcm(
+        outBytes: ByteArray,
+        dstOffset: Int,
+        maxFrames: Int,
+        timeoutMs: Int
+    ): Int {
+        if (!libraryLoaded) return 0
+        return nativeWaitAndReadMicPcm(outBytes, dstOffset, maxFrames, timeoutMs)
+    }
+
     fun setMicGain(gain: Float) {
         if (!libraryLoaded) return
         nativeSetMicGain(gain)
@@ -130,6 +140,12 @@ object AudioBridge {
     private external fun nativeStartMic(channels: Int): Boolean
     private external fun nativeStopMic()
     private external fun nativeReadMicPcm(outBytes: ByteArray, framesRequested: Int): Int
+    private external fun nativeWaitAndReadMicPcm(
+        outBytes: ByteArray,
+        dstOffset: Int,
+        maxFrames: Int,
+        timeoutMs: Int
+    ): Int
     private external fun nativeSetMicGain(gain: Float)
     private external fun nativeGetBufferFillMs(): Float
     private external fun nativeGetUnderrunCount(): Long

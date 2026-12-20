@@ -12,12 +12,14 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.unit.Dp
@@ -25,6 +27,7 @@ import androidx.compose.ui.unit.dp
 
 /**
  * Subtle 40.dp architectural drafting grid backdrop matching HYDE/PureScan.
+ * Caches the grid Path in `drawWithCache` so redraws issue a single drawPath call.
  */
 @Composable
 fun DraftingGridBackdrop(
@@ -32,30 +35,32 @@ fun DraftingGridBackdrop(
     cellSize: Dp = 40.dp,
     lineColor: Color = NectAdaColors.InkPrimary.copy(alpha = 0.04f)
 ) {
-    Canvas(modifier = modifier.fillMaxSize().background(NectAdaColors.AppCanvas)) {
-        val stepPx = cellSize.toPx()
-        val strokePx = 1.dp.toPx() * 0.6f
-        var x = 0f
-        while (x <= size.width) {
-            drawLine(
-                color = lineColor,
-                start = Offset(x, 0f),
-                end = Offset(x, size.height),
-                strokeWidth = strokePx
-            )
-            x += stepPx
-        }
-        var y = 0f
-        while (y <= size.height) {
-            drawLine(
-                color = lineColor,
-                start = Offset(0f, y),
-                end = Offset(size.width, y),
-                strokeWidth = strokePx
-            )
-            y += stepPx
-        }
-    }
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(NectAdaColors.AppCanvas)
+            .drawWithCache {
+                val stepPx = cellSize.toPx().coerceAtLeast(1f)
+                val stroke = Stroke(width = 1.dp.toPx() * 0.6f)
+                val gridPath = Path().apply {
+                    var x = 0f
+                    while (x <= size.width) {
+                        moveTo(x, 0f)
+                        lineTo(x, size.height)
+                        x += stepPx
+                    }
+                    var y = 0f
+                    while (y <= size.height) {
+                        moveTo(0f, y)
+                        lineTo(size.width, y)
+                        y += stepPx
+                    }
+                }
+                onDrawBehind {
+                    drawPath(path = gridPath, color = lineColor, style = stroke)
+                }
+            }
+    )
 }
 
 /**
@@ -106,6 +111,7 @@ fun DraftingFrame(
 
 /**
  * 45-degree rotated emerald live-link diamond indicator.
+ * Reads animation state strictly inside the Canvas draw scope to skip composition/layout per frame.
  */
 @Composable
 fun LiveDiamond(
@@ -114,9 +120,9 @@ fun LiveDiamond(
     modifier: Modifier = Modifier,
     size: Dp = 8.dp
 ) {
-    val alpha = if (pulse) {
+    val animState: State<Float>? = if (pulse) {
         val transition = rememberInfiniteTransition(label = "liveDiamondPulse")
-        val anim by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 1.0f,
             targetValue = 0.35f,
             animationSpec = infiniteRepeatable(
@@ -125,17 +131,17 @@ fun LiveDiamond(
             ),
             label = "liveAlpha"
         )
-        anim
     } else {
-        1.0f
+        null
     }
 
     Canvas(modifier = modifier.size(size)) {
+        val currentAlpha = animState?.value ?: 1.0f
         val side = this.size.minDimension * 0.72f
         val topLeft = Offset((this.size.width - side) / 2f, (this.size.height - side) / 2f)
         rotate(degrees = 45f) {
             drawRect(
-                color = color.copy(alpha = alpha),
+                color = color.copy(alpha = currentAlpha),
                 topLeft = topLeft,
                 size = Size(side, side)
             )

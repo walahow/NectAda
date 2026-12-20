@@ -1,10 +1,10 @@
 //! Device discovery for USB (`adb devices -l`) and Wi-Fi (mDNS `_nectada._tcp.local.`),
 //! plus local LAN IPv4 detection for QR pairing.
 
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use nectada_proto::{CONTROL_PORT, MDNS_SERVICE_TYPE};
 use tokio::process::Command;
 
@@ -12,6 +12,49 @@ use crate::{DiscoveredDevice, LinkKind};
 
 const MDNS_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const MDNS_PORT: u16 = 5353;
+
+/// Returns `true` only for RFC1918 private LAN, link-local, or loopback IP addresses.
+pub fn is_allowed_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local() || v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        }
+    }
+}
+
+/// Validate an ADB device serial to prevent flag injection or malformed arguments.
+pub fn validate_adb_serial(serial: &str) -> Result<()> {
+    if serial.is_empty() || serial.len() > 64 {
+        bail!("invalid ADB serial length");
+    }
+    if serial.starts_with('-') {
+        bail!("invalid ADB serial: cannot start with '-'");
+    }
+    if !serial
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+    {
+        bail!("invalid ADB serial: contains disallowed characters");
+    }
+    Ok(())
+}
+
+fn sanitize_device_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "NectAda Device".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 /// Detect the preferred local LAN IPv4 address used to reach the internet/router.
 pub fn detect_local_ipv4() -> Ipv4Addr {
@@ -261,11 +304,26 @@ pub fn parse_mdns_response(pkt: &[u8], sender_ip: std::net::IpAddr) -> Option<Di
         return None;
     }
 
-    let host = ipv4
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|| sender_ip.to_string());
+    // Security (M-04): never allow an mDNS A-record to redirect us to a different host or public IP.
+    // Only trust `sender_ip` (and reject non-LAN/non-private senders).
+    if !is_allowed_lan_ip(sender_ip) {
+        return None;
+    }
+    if let Some(a_ip) = ipv4 {
+        if IpAddr::V4(a_ip) != sender_ip {
+            return None;
+        }
+    }
+    if port == 0 {
+        return None;
+    }
+
+    let host = sender_ip.to_string();
+    let display_name = name
+        .map(|n| sanitize_device_name(&n))
+        .unwrap_or_else(|| format!("NectAda ({host})"));
     Some(DiscoveredDevice {
-        name: name.unwrap_or_else(|| format!("NectAda ({host})")),
+        name: display_name,
         host,
         port,
         link_kind: LinkKind::Wifi,
@@ -384,5 +442,29 @@ ABC123\tunauthorized
         assert_eq!(dev.host, "192.168.1.77");
         assert_eq!(dev.port, 49200);
         assert_eq!(dev.link_kind, LinkKind::Wifi);
+
+        // Spoofed A-record mismatching sender_ip must be rejected (M-04)
+        assert!(parse_mdns_response(
+            &pkt,
+            std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99))
+        )
+        .is_none());
+
+        // Public IP sender must be rejected (M-04)
+        assert!(parse_mdns_response(&pkt, std::net::IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))).is_none());
+    }
+
+    #[test]
+    fn validates_adb_serial_and_lan_ips() {
+        assert!(validate_adb_serial("153867056F000869").is_ok());
+        assert!(validate_adb_serial("emulator-5554").is_ok());
+        assert!(validate_adb_serial("-P").is_err());
+        assert!(validate_adb_serial("abc;whoami").is_err());
+        assert!(validate_adb_serial("").is_err());
+
+        assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))));
+        assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+        assert!(is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
+        assert!(!is_allowed_lan_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
     }
 }

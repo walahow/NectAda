@@ -1,10 +1,11 @@
 # NectAda (`d:\proj\NectAda`) — Project Handoff
 
 ## What It Is
-**NectAda** is an ultra-low-latency Windows 11 ↔ Android device bridge (Wired **USB** + **5 GHz Wi-Fi**) allowing a PC to use an Android phone as:
+**NectAda** is an ultra-low-latency, **end-to-end encrypted (Protocol v2)** Windows 11 ↔ Android device bridge (Wired **USB** + opt-in **5 GHz Wi-Fi**) allowing a PC to use an Android phone as:
 1. **Lossless Gaming Speaker (PC → Phone):** 48 kHz 16/24-bit stereo PCM via Windows WASAPI low-latency loopback (2 ms high-res `WaitableTimer` + silent render keep-alive + auto-follow default playback + 60 Hz `IAudioEndpointVolume` taskbar volume/mute sync) → Android C++ Oboe/AAudio fast-path playback (`burst * 3`, `12/18/28 ms` USB & `18/26/40 ms` Wi-Fi buffers, EWMA clock-drift micro-resampling, 2 ms anti-pop crossfade).
 2. **Wideband Microphone (Phone → PC):** Android Oboe `InputPreset::VoiceRecognition` hardware analog preamp (48 kHz PCM) → Windows VB-Cable (`CABLE In 16ch` default / `CABLE Input` → `CABLE Output`) via native `GetMixFormat()` multi-channel rendering, with `0–1600%` soft-limited preamp, `-55 dBFS` floor gate, Echo Guard, VB-Cable cross-bus feedback-loop guard, and 3-second zero-feedback `TEST MIC (3S)`.
-3. **1080p 30fps Low-Latency Camera (Phone → PC):** Android `Camera2` → zero-copy `MediaCodec` H.264 Baseline (`KEY_LATENCY=1`, `0 B-frames`, `KEY_LOW_LATENCY=1`) / HEVC (`22/12/6 Mbps`) → Windows Media Foundation low-latency decode (`GetAttributes()` `AVLowLatencyMode=1` + `MF_LOW_LATENCY=1` + `WorkerThreads=1`, `1920×1088 → 1920×1080` NV12 packing) → cross-session file-backed triple-buffer (`C:\ProgramData\NectAda\video_frame.shm`) → Windows 11 `MFCreateVirtualCamera` COM DLL (`C:\ProgramData\NectAda\nectada_vcam.dll`, exposed as **`NectAda Camera (Windows Virtual Camera)`**).
+3. **1080p 30fps Low-Latency Camera (Phone → PC):** Android `Camera2` → zero-copy `MediaCodec` H.264 Baseline (`KEY_LATENCY=1`, `0 B-frames`, `KEY_LOW_LATENCY=1`) / HEVC (`22/12/6 Mbps`) → Windows Media Foundation low-latency decode (`GetAttributes()` `AVLowLatencyMode=1` + `MF_LOW_LATENCY=1` + `WorkerThreads=1`, `1920×1088 → 1920×1080` NV12 packing) → cross-session file-backed triple-buffer (`C:\ProgramData\NectAda\video_frame.shm`, protected DACL `SYSTEM/Admins/CurrentUser/LOCAL SERVICE` only, zeroed on stop/disconnect) → Windows 11 `MFCreateVirtualCamera` COM DLL (`C:\Program Files\NectAda\nectada_vcam.dll`, exposed as **`NectAda Camera (Windows Virtual Camera)`**).
+4. **Protocol v2 Security:** Ephemeral P-256 ECDH + 6-digit Pairing PIN (PBKDF2-HMAC-SHA256 100k iters, 3-failure rate limit + PIN rotation) → persistent paired PSK (Android Keystore AES-256-GCM / Windows user-only `trust_store.json`) → **AES-256-GCM** encrypted Control TCP & Media UDP/TCP with 64-packet per-stream anti-replay windows; safe **`USB ONLY` default** (`127.0.0.1`-only bindings, zero mDNS/UDP exposure until Wi-Fi is opted in); automatic Camera/Mic/Speaker/Blackout teardown on disconnect or 6 s heartbeat timeout; automatic `adb forward --remove` cleanup.
 
 UI on both Windows (Tauri v2 + React 19 + Tailwind v4) and Android (Kotlin + Jetpack Compose) follows the **HYDE** (`D:\proj\HYDE`) & **PureScan** (`D:\proj\PDFConvert`) monochrome architectural aesthetic, with studio dBFS (`-54..0 dB`) VU meters, persistent `localStorage` defaults, and full-immersive Android **OLED Blackout** (hides both status and navigation bars).
 
@@ -38,11 +39,11 @@ cd d:\proj\NectAda; cargo build --release -p nectada-desktop --features custom-p
 Copy-Item target\release\nectada-desktop.exe "$env:LOCALAPPDATA\Programs\NectAda\NectAda.exe" -Force
 Copy-Item target\release\nectada_vcam.dll "C:\ProgramData\NectAda\nectada_vcam.dll" -Force
 
-# Register Virtual Camera in HKLM (elevated / UAC)
-regsvr32 C:\ProgramData\NectAda\nectada_vcam.dll
+# Register hardened Virtual Camera DLL in C:\Program Files\NectAda (elevated / UAC)
+.\scripts\install_vcam_admin.ps1
 
 # Build, test, and install Android APK onto USB phone
-cd d:\proj\NectAda\apps\android; .\gradlew.bat testDebugUnitTest assembleDebug --no-daemon
+cd d:\proj\NectAda\apps\android; .\gradlew.bat testDebugUnitTest assembleDebug assembleRelease --no-daemon
 adb install -r d:\proj\NectAda\apps\android\app\build\outputs\apk\debug\app-debug.apk
 ```
 

@@ -20,9 +20,17 @@ export interface DiscoveredDevice {
   serial: string | null;
 }
 
+export interface TrustedDeviceInfo {
+  device_id: string;
+  device_name: string;
+  paired_at_unix: number;
+}
+
 export interface TelemetrySnapshot {
   connected: boolean;
+  encrypted: boolean;
   link_kind: LinkKind | null;
+  device_id: string | null;
   device_name: string | null;
   android_api: number | null;
   rtt_ms: number;
@@ -48,11 +56,27 @@ export interface TelemetrySnapshot {
   mic_test_state: 'idle' | 'recording' | 'playing';
 }
 
+export interface AudioLevelSnapshot {
+  connected: boolean;
+  speaker_active: boolean;
+  mic_active: boolean;
+  speaker_peak_l: number;
+  speaker_peak_r: number;
+  mic_peak: number;
+}
+
 export interface PreviewFrame {
   width: number;
   height: number;
   frame_id: number;
   rgba_base64: string;
+}
+
+export interface RawPreviewFrame {
+  width: number;
+  height: number;
+  frame_id: number;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
 }
 
 export interface SpeakerConfigState {
@@ -78,4 +102,41 @@ export interface CameraConfigState {
   lens: CameraLens;
   torch: boolean;
   lockAeAf: boolean;
+}
+
+export interface SystemSettingsState {
+  runInBackground: boolean;
+  launchOnStartup: boolean;
+}
+
+export interface AppSpeakerSettings {
+  enabled: boolean;
+  device_id: string | null;
+  pcm_24bit: boolean;
+  latency_mode: LatencyMode;
+  gain: number;
+  sync_windows_volume: boolean;
+}
+
+export interface AppMicSettings {
+  enabled: boolean;
+  sink_device_id: string | null;
+  gain: number;
+  echo_guard: boolean;
+}
+
+export interface AppCameraSettings {
+  enabled: boolean;
+  preset: VideoPreset;
+  codec: VideoCodec;
+  lens: CameraLens;
+  torch: boolean;
+  lock_ae_af: boolean;
+}
+
+export interface AppSettings {
+  speaker: AppSpeakerSettings;
+  mic: AppMicSettings;
+  camera: AppCameraSettings;
+  run_in_background: boolean;
 }

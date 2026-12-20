@@ -162,8 +162,10 @@ impl WasapiRenderSink {
             .Start()
             .context("IAudioClient::Start failed for render sink")?;
 
+        let needs_resample = out_rate != AUDIO_SAMPLE_RATE;
         info!(
-            "WASAPI render sink opened on '{name}' (buffer={buffer_frames} frames @ {out_rate} Hz f32, {out_channels} ch)"
+            "WASAPI render sink opened on '{name}' (buffer={buffer_frames} frames @ {out_rate} Hz f32, {out_channels} ch, direct={})",
+            !needs_resample
         );
         Ok(Self {
             name,
@@ -174,10 +176,83 @@ impl WasapiRenderSink {
             out_channels,
             resampler: LinearResampler::new(AUDIO_SAMPLE_RATE, out_rate),
             com_owned,
-            stereo_buf: Vec::with_capacity(1024),
-            resampled_buf: Vec::with_capacity(1024),
-            scratch: Vec::with_capacity(1024 * out_channels),
+            stereo_buf: if needs_resample {
+                Vec::with_capacity(1024)
+            } else {
+                Vec::new()
+            },
+            resampled_buf: if needs_resample {
+                Vec::with_capacity(1024)
+            } else {
+                Vec::new()
+            },
+            scratch: if needs_resample {
+                Vec::with_capacity(1024 * out_channels)
+            } else {
+                Vec::new()
+            },
         })
+    }
+}
+
+/// Write interleaved `f32` PCM directly into a WASAPI shared-mode Float32 render buffer
+/// with zero intermediate copies (duplicating mono to L/R and zeroing unused channels > 1).
+#[inline]
+fn write_direct_pcm(
+    samples: &[f32],
+    in_ch: usize,
+    frame_offset: usize,
+    to_write: usize,
+    dst: &mut [f32],
+    out_ch: usize,
+) {
+    if in_ch == 1 {
+        let src = &samples[frame_offset..frame_offset + to_write];
+        match out_ch {
+            1 => dst.copy_from_slice(src),
+            2 => {
+                for (i, &s) in src.iter().enumerate() {
+                    dst[i * 2] = s;
+                    dst[i * 2 + 1] = s;
+                }
+            }
+            _ => {
+                for (i, &s) in src.iter().enumerate() {
+                    let base = i * out_ch;
+                    dst[base] = s;
+                    dst[base + 1] = s;
+                    dst[base + 2..base + out_ch].fill(0.0);
+                }
+            }
+        }
+    } else {
+        match out_ch {
+            1 => {
+                for i in 0..to_write {
+                    let sb = (frame_offset + i) * in_ch;
+                    dst[i] = 0.5 * (samples[sb] + samples[sb + 1]);
+                }
+            }
+            2 if in_ch == 2 => {
+                dst.copy_from_slice(&samples[frame_offset * 2..(frame_offset + to_write) * 2]);
+            }
+            2 => {
+                for i in 0..to_write {
+                    let sb = (frame_offset + i) * in_ch;
+                    dst[i * 2] = samples[sb];
+                    dst[i * 2 + 1] = samples[sb + 1];
+                }
+            }
+            _ => {
+                for i in 0..to_write {
+                    let sb = (frame_offset + i) * in_ch;
+                    let base = i * out_ch;
+                    dst[base] = samples[sb];
+                    dst[base + 1] = samples[sb + 1];
+                    dst[base + 2..base + out_ch].fill(0.0);
+                }
+            }
+        }
     }
 }
 
@@ -192,6 +267,48 @@ impl AudioOutputSink for WasapiRenderSink {
         }
         let ch = channels.max(1) as usize;
         let in_frames = samples.len() / ch;
+        if in_frames == 0 {
+            return Ok(());
+        }
+        let out_ch = self.out_channels;
+
+        // Zero-scratch fast path for native 48 kHz -> 48 kHz endpoints (standard VB-Cable setup).
+        if self.resampler.in_rate() == self.resampler.out_rate() {
+            let mut frame_offset = 0usize;
+            while frame_offset < in_frames {
+                let padding = unsafe { self.audio_client.GetCurrentPadding().unwrap_or(0) };
+                let avail = self.buffer_frames.saturating_sub(padding) as usize;
+                if avail == 0 {
+                    let wait = unsafe { WaitForSingleObject(self.event_handle, 12) };
+                    if wait != WAIT_OBJECT_0 {
+                        warn!(
+                            "WASAPI render sink '{}' stalled; dropping {} frames",
+                            self.name,
+                            in_frames - frame_offset
+                        );
+                        break;
+                    }
+                    continue;
+                }
+                let to_write = avail.min(in_frames - frame_offset);
+                unsafe {
+                    let dst_ptr = self
+                        .render_client
+                        .GetBuffer(to_write as u32)
+                        .context("IAudioRenderClient::GetBuffer failed")?;
+                    let dst_slice =
+                        std::slice::from_raw_parts_mut(dst_ptr as *mut f32, to_write * out_ch);
+                    write_direct_pcm(samples, ch, frame_offset, to_write, dst_slice, out_ch);
+                    self.render_client
+                        .ReleaseBuffer(to_write as u32, 0)
+                        .context("IAudioRenderClient::ReleaseBuffer failed")?;
+                }
+                frame_offset += to_write;
+            }
+            return Ok(());
+        }
+
+        // Resampling fallback path for non-48 kHz endpoints (e.g. 44.1 kHz or 96 kHz).
         self.stereo_buf.clear();
         self.stereo_buf.reserve(in_frames * 2);
 
@@ -217,7 +334,6 @@ impl AudioOutputSink for WasapiRenderSink {
             return Ok(());
         }
 
-        let out_ch = self.out_channels;
         self.scratch.clear();
         self.scratch.reserve(out_frames * out_ch);
         match out_ch {
@@ -295,6 +411,40 @@ impl Drop for WasapiRenderSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_direct_pcm_handles_mono_and_stereo_to_multichannel() {
+        // Mono -> 16ch (pre-filled with sentinel 9.0 to ensure unused channels are zeroed)
+        let mono = [0.25f32, -0.5, 0.75];
+        let mut dst16 = vec![9.0f32; 2 * 16];
+        write_direct_pcm(&mono, 1, 1, 2, &mut dst16, 16);
+        assert_eq!(dst16[0], -0.5);
+        assert_eq!(dst16[1], -0.5);
+        assert!(dst16[2..16].iter().all(|&v| v == 0.0));
+        assert_eq!(dst16[16], 0.75);
+        assert_eq!(dst16[17], 0.75);
+        assert!(dst16[18..32].iter().all(|&v| v == 0.0));
+
+        // Stereo -> 16ch
+        let stereo = [0.1f32, -0.2, 0.3, -0.4];
+        let mut dst_s16 = vec![9.0f32; 2 * 16];
+        write_direct_pcm(&stereo, 2, 0, 2, &mut dst_s16, 16);
+        assert_eq!((dst_s16[0], dst_s16[1]), (0.1, -0.2));
+        assert!(dst_s16[2..16].iter().all(|&v| v == 0.0));
+        assert_eq!((dst_s16[16], dst_s16[17]), (0.3, -0.4));
+        assert!(dst_s16[18..32].iter().all(|&v| v == 0.0));
+
+        // Stereo -> mono downmix
+        let mut dst1 = [0.0f32; 2];
+        write_direct_pcm(&stereo, 2, 0, 2, &mut dst1, 1);
+        assert!((dst1[0] - (-0.05)).abs() < 1e-6);
+        assert!((dst1[1] - (-0.05)).abs() < 1e-6);
+
+        // Stereo -> stereo direct copy
+        let mut dst2 = [0.0f32; 4];
+        write_direct_pcm(&stereo, 2, 0, 2, &mut dst2, 2);
+        assert_eq!(dst2, stereo);
+    }
 
     #[test]
     #[ignore = "requires live CABLE In 16ch VB-Cable endpoint"]

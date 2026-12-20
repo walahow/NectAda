@@ -16,11 +16,12 @@ object NectAdaProto {
     const val CONTROL_PORT: Int = 49200
     const val MEDIA_SPEAKER_PORT: Int = 49201
     const val MEDIA_UPSTREAM_PORT: Int = 49202
+    const val MEDIA_VIDEO_USB_PORT: Int = 49203
 
     /** Android NsdManager expects the service type without trailing `.local.`. */
     const val MDNS_SERVICE_TYPE: String = "_nectada._tcp."
 
-    const val PROTOCOL_VERSION: Int = 1
+    const val PROTOCOL_VERSION: Int = 2
     const val MAGIC_0: Byte = 'N'.code.toByte()
     const val MAGIC_1: Byte = 'A'.code.toByte()
     const val MEDIA_HEADER_LEN: Int = 16
@@ -36,8 +37,10 @@ object NectAdaProto {
      */
     const val MAX_TCP_SINGLE_VIDEO_PAYLOAD: Int = 65_000
     const val MAX_TCP_SPLIT_VIDEO_PAYLOAD: Int = 32_768
+    const val MAX_USB_VIDEO_FRAME_BYTES: Int = 2 * 1024 * 1024
     const val MAX_CONTROL_FRAME_BYTES: Int = 1_048_576
     const val DSCP_EF_TOS: Int = 0xB8
+    const val DSCP_AF41_TOS: Int = 0x88
 
     object Flags {
         const val END_OR_KEYFRAME: Int = 1 shl 0
@@ -54,9 +57,13 @@ object NectAdaProto {
         PONG(5);
 
         companion object {
-            fun fromByte(b: Byte): StreamId? {
-                val id = b.toInt() and 0xFF
-                return entries.firstOrNull { it.value == id }
+            fun fromByte(b: Byte): StreamId? = when (b.toInt() and 0xFF) {
+                1 -> SPEAKER_PCM
+                2 -> MIC_PCM
+                3 -> VIDEO_CHUNK
+                4 -> PING
+                5 -> PONG
+                else -> null
             }
         }
     }
@@ -197,6 +204,62 @@ object NectAdaProto {
         return out
     }
 
+    /**
+     * Zero-allocation streaming video fragmenter: builds each `[16B MediaHeader][4B VideoFragHeader][slice]`
+     * directly inside [scratchBuf] and invokes [onFragment] with `(scratchBuf, totalLen)`.
+     * Returns the number of fragments emitted, or `0` if empty or exceeding the 255-fragment limit.
+     */
+    inline fun forEachVideoFragment(
+        frameId: Int,
+        seqCounter: SeqCounter,
+        timestampUs: Long,
+        isKeyframe: Boolean,
+        isHevc: Boolean,
+        annexB: ByteArray,
+        annexBLen: Int,
+        maxChunk: Int,
+        scratchBuf: ByteArray,
+        onFragment: (ByteArray, Int) -> Unit
+    ): Int {
+        if (annexBLen <= 0 || annexBLen > annexB.size) return 0
+        val chunkSize = maxChunk.coerceAtLeast(128)
+        val totalChunks = ((annexBLen + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+        if (totalChunks > 255) {
+            return 0
+        }
+
+        val maxPktLen = MEDIA_HEADER_LEN + VIDEO_FRAG_HEADER_LEN + minOf(chunkSize, annexBLen)
+        require(scratchBuf.size >= maxPktLen) {
+            "scratchBuf too small: need $maxPktLen, got ${scratchBuf.size}"
+        }
+
+        var headerFlags = 0
+        if (isKeyframe) headerFlags = headerFlags or Flags.END_OR_KEYFRAME
+        if (isHevc) headerFlags = headerFlags or Flags.VIDEO_HEVC
+
+        val fid = frameId and 0xFFFF
+        scratchBuf[0] = MAGIC_0
+        scratchBuf[1] = MAGIC_1
+        scratchBuf[2] = StreamId.VIDEO_CHUNK.value.toByte()
+        scratchBuf[3] = (headerFlags and 0xFF).toByte()
+        putU64Le(scratchBuf, 8, timestampUs)
+        putU16Le(scratchBuf, MEDIA_HEADER_LEN, fid)
+        scratchBuf[MEDIA_HEADER_LEN + 3] = (totalChunks and 0xFF).toByte()
+
+        for (idx in 0 until totalChunks) {
+            val start = idx * chunkSize
+            val end = minOf(start + chunkSize, annexBLen)
+            val sliceLen = end - start
+
+            putU32Le(scratchBuf, 4, seqCounter.next())
+            scratchBuf[MEDIA_HEADER_LEN + 2] = (idx and 0xFF).toByte()
+            System.arraycopy(annexB, start, scratchBuf, MEDIA_HEADER_LEN + VIDEO_FRAG_HEADER_LEN, sliceLen)
+
+            onFragment(scratchBuf, MEDIA_HEADER_LEN + VIDEO_FRAG_HEADER_LEN + sliceLen)
+        }
+        return totalChunks
+    }
+
     val controlJson: Json = Json {
         classDiscriminator = "type"
         encodeDefaults = true
@@ -242,6 +305,45 @@ object NectAdaProto {
     }
 
     @Throws(IOException::class)
+    fun writeEncryptedControlFrame(
+        out: OutputStream,
+        cipher: NectAdaCrypto.ControlCipher,
+        msg: ControlMessage
+    ) {
+        val plaintext = controlJson.encodeToString(ControlMessage.serializer(), msg)
+            .encodeToByteArray()
+        val ct = cipher.encrypt(plaintext)
+        val frame = ByteArray(4 + ct.size)
+        putU32Le(frame, 0, ct.size.toLong())
+        System.arraycopy(ct, 0, frame, 4, ct.size)
+        out.write(frame)
+        out.flush()
+    }
+
+    @Throws(IOException::class)
+    fun readEncryptedControlFrame(
+        input: InputStream,
+        cipher: NectAdaCrypto.ControlCipher
+    ): ControlMessage? {
+        val lenBuf = ByteArray(4)
+        if (!readFullyOrEof(input, lenBuf, 0, 4)) return null
+        val len = getU32Le(lenBuf, 0)
+        if (len < NectAdaCrypto.GCM_TAG_LEN.toLong() || len > (MAX_CONTROL_FRAME_BYTES + NectAdaCrypto.GCM_TAG_LEN).toLong()) {
+            throw IOException("Invalid encrypted control frame length: $len")
+        }
+        val ct = ByteArray(len.toInt())
+        if (!readFullyOrEof(input, ct, 0, ct.size)) {
+            throw EOFException("Truncated encrypted control frame body")
+        }
+        val pt = try {
+            cipher.decrypt(ct)
+        } catch (e: Exception) {
+            throw IOException("Control frame AES-256-GCM authentication failed", e)
+        }
+        return decodeControlPayload(pt)
+    }
+
+    @Throws(IOException::class)
     fun writeTcpMediaPacket(out: OutputStream, packet: ByteArray) {
         require(packet.size in 1..65_535) {
             "TCP media packet size out of u16 bounds: ${packet.size}"
@@ -254,8 +356,11 @@ object NectAdaProto {
     }
 
     @Throws(IOException::class)
-    fun readTcpMediaPacket(input: InputStream, scratch: ByteArray): Int {
-        val lenBuf = ByteArray(2)
+    fun readTcpMediaPacket(
+        input: InputStream,
+        scratch: ByteArray,
+        lenBuf: ByteArray = ByteArray(2)
+    ): Int {
         if (!readFullyOrEof(input, lenBuf, 0, 2)) return -1
         val len = getU16Le(lenBuf, 0)
         if (len <= 0) return 0
@@ -270,6 +375,51 @@ object NectAdaProto {
             return 0
         }
         if (!readFullyOrEof(input, scratch, 0, len)) return -1
+        return len
+    }
+
+    @Throws(IOException::class)
+    fun writeTcpVideoPacket(
+        out: OutputStream,
+        packet: ByteArray,
+        length: Int = packet.size,
+        lenBuf: ByteArray = ByteArray(4)
+    ) {
+        require(length in 1..MAX_USB_VIDEO_FRAME_BYTES && length <= packet.size) {
+            "TCP video packet size out of bounds: $length"
+        }
+        require(lenBuf.size >= 4) { "lenBuf must be at least 4 bytes" }
+        putU32Le(lenBuf, 0, length.toLong())
+        out.write(lenBuf, 0, 4)
+        out.write(packet, 0, length)
+        out.flush()
+    }
+
+    @Throws(IOException::class)
+    fun readTcpVideoPacket(
+        input: InputStream,
+        dst: ByteArray,
+        lenBuf: ByteArray = ByteArray(4)
+    ): Int {
+        require(lenBuf.size >= 4) { "lenBuf must be at least 4 bytes" }
+        if (!readFullyOrEof(input, lenBuf, 0, 4)) return -1
+        val lenLong = getU32Le(lenBuf, 0)
+        if (lenLong <= 0L) return 0
+        if (lenLong > MAX_USB_VIDEO_FRAME_BYTES.toLong()) {
+            throw IOException("Oversized USB video packet: $lenLong B")
+        }
+        val len = lenLong.toInt()
+        if (len > dst.size) {
+            // Drain oversized packet cleanly rather than stalling stream framing.
+            var remaining = len
+            while (remaining > 0) {
+                val n = input.read(dst, 0, minOf(remaining, dst.size))
+                if (n < 0) return -1
+                remaining -= n
+            }
+            return 0
+        }
+        if (!readFullyOrEof(input, dst, 0, len)) return -1
         return len
     }
 
@@ -406,7 +556,61 @@ enum class CameraLens {
 }
 
 @Serializable
+enum class AuthMode {
+    @SerialName("pin")
+    PIN,
+
+    @SerialName("psk")
+    PSK
+}
+
+@Serializable
 sealed interface ControlMessage {
+    @Serializable
+    @SerialName("auth_init")
+    data class AuthInit(
+        @SerialName("protocol_version") val protocolVersion: Int,
+        @SerialName("client_id") val clientId: String,
+        @SerialName("host_name") val hostName: String,
+        @SerialName("client_eph_pub") val clientEphPub: String,
+        @SerialName("client_nonce") val clientNonce: String,
+        @SerialName("has_psk") val hasPsk: Boolean
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("auth_challenge")
+    data class AuthChallenge(
+        @SerialName("protocol_version") val protocolVersion: Int,
+        @SerialName("device_id") val deviceId: String,
+        @SerialName("server_eph_pub") val serverEphPub: String,
+        @SerialName("server_nonce") val serverNonce: String,
+        @SerialName("auth_mode") val authMode: AuthMode
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("auth_verify")
+    data class AuthVerify(
+        @SerialName("client_proof") val clientProof: String
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("auth_ok")
+    data class AuthOk(
+        @SerialName("server_proof") val serverProof: String,
+        @SerialName("device_name") val deviceName: String,
+        @SerialName("android_api") val androidApi: Long,
+        @SerialName("native_sample_rate") val nativeSampleRate: Long,
+        @SerialName("native_burst_frames") val nativeBurstFrames: Long,
+        @SerialName("speaker_udp_port") val speakerUdpPort: Int,
+        @SerialName("upstream_udp_port") val upstreamUdpPort: Int
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("auth_error")
+    data class AuthError(
+        @SerialName("reason") val reason: String
+    ) : ControlMessage
+
     @Serializable
     @SerialName("hello")
     data class Hello(

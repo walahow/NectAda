@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import android.util.Range
 import android.util.Size
@@ -35,16 +36,19 @@ data class CameraStreamConfig(
     val codec: VideoCodec = VideoCodec.H264,
     val lens: CameraLens = CameraLens.BACK_MAIN,
     val torch: Boolean = false,
-    val lockAeAf: Boolean = false
+    val lockAeAf: Boolean = false,
+    val iFrameIntervalSec: Int = 5
 )
 
 /**
  * Zero-copy Camera2 -> MediaCodec Surface hardware encoder pipeline.
+ * Uses asynchronous `MediaCodec.setCallback()` on a dedicated display-priority HandlerThread,
+ * releasing hardware output buffers BEFORE network I/O with zero per-frame allocations.
  * Produces Annex-B H.264/HEVC access units with cached SPS/PPS/VPS prepended on every IDR frame.
  */
 class LowLatencyCamera(
     context: Context,
-    private val onAccessUnit: (annexB: ByteArray, timestampUs: Long, isKeyframe: Boolean, isHevc: Boolean) -> Unit,
+    private val onAccessUnit: (annexB: ByteArray, length: Int, timestampUs: Long, isKeyframe: Boolean, isHevc: Boolean) -> Unit,
     private val onError: (String) -> Unit
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -52,7 +56,8 @@ class LowLatencyCamera(
 
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
-    private var encoderThread: Thread? = null
+    private var codecThread: HandlerThread? = null
+    private var codecHandler: Handler? = null
 
     @Volatile
     private var running = false
@@ -61,10 +66,22 @@ class LowLatencyCamera(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var captureBuilder: CaptureRequest.Builder? = null
+    @Volatile
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var hasFlash = false
     private var isHevcActive = false
+
+    // ISP low-latency mode capabilities for the active camera
+    private var supportsVideoStabOff = true
+    private var supportsOpticalStabOff = false
+    private var supportsNoiseReductionFast = false
+    private var supportsEdgeFast = false
+    private var supportsHotPixelFast = false
+    private var supportsAberrationFast = false
+
+    // Reusable Annex-B frame copy buffer owned exclusively by the MediaCodec callback thread
+    private var frameCopyBuf = ByteArray(128 * 1024)
 
     @Volatile
     private var codecConfigBytes: ByteArray? = null
@@ -79,7 +96,8 @@ class LowLatencyCamera(
                 prev.height == config.height &&
                 prev.fps == config.fps &&
                 prev.codec == config.codec &&
-                prev.lens == config.lens
+                prev.lens == config.lens &&
+                prev.iFrameIntervalSec == config.iFrameIntervalSec
             ) {
                 // Fast path: adjust bitrate / torch / AE-AF without tearing down Camera2.
                 if (prev.preset != config.preset) {
@@ -132,11 +150,30 @@ class LowLatencyCamera(
             return
         }
         hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        supportsVideoStabOff = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF) ?: true
+        supportsOpticalStabOff = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF) == true
+        supportsNoiseReductionFast = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+            ?.contains(CaptureRequest.NOISE_REDUCTION_MODE_FAST) == true
+        supportsEdgeFast = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+            ?.contains(CaptureRequest.EDGE_MODE_FAST) == true
+        supportsHotPixelFast = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)
+            ?.contains(CaptureRequest.HOT_PIXEL_MODE_FAST) == true
+        supportsAberrationFast = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES)
+            ?.contains(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST) == true
+
         val chosenSize = selectVideoSize(chars, config.width, config.height)
         val fpsRange = selectFpsRange(chars, config.fps)
 
-        val encoder = createEncoder(chosenSize.width, chosenSize.height, config)
+        val encCbThread = HandlerThread("NectAdaCodecCb", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
+        val encCbHandler = Handler(encCbThread.looper)
+        codecThread = encCbThread
+        codecHandler = encCbHandler
+
+        val encoder = createEncoder(chosenSize.width, chosenSize.height, config, encCbHandler)
         if (encoder == null) {
+            stopLocked()
             onError("Hardware ${config.codec} encoder unavailable")
             return
         }
@@ -146,6 +183,7 @@ class LowLatencyCamera(
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create MediaCodec input Surface", e)
             runCatching { encoder.release() }
+            stopLocked()
             onError("Encoder input Surface creation failed")
             return
         }
@@ -157,7 +195,7 @@ class LowLatencyCamera(
         currentConfig = config.copy(width = chosenSize.width, height = chosenSize.height)
         running = true
 
-        val thread = HandlerThread("NectAdaCamera2").also { it.start() }
+        val thread = HandlerThread("NectAdaCamera2", Process.THREAD_PRIORITY_DISPLAY).also { it.start() }
         val handler = Handler(thread.looper)
         cameraThread = thread
         cameraHandler = handler
@@ -171,16 +209,27 @@ class LowLatencyCamera(
             return
         }
 
-        encoderThread = Thread({ drainEncoderLoop(encoder) }, "NectAdaEncoderDrain").apply {
-            priority = Thread.MAX_PRIORITY - 1
-            start()
-        }
-
         openCameraDevice(cameraId, surface, fpsRange, config, handler)
     }
 
-    private fun createEncoder(width: Int, height: Int, config: CameraStreamConfig): MediaCodec? {
+    private fun selectAvcLevel(width: Int, height: Int, fps: Int): Int {
+        val pixels = width.toLong() * height.toLong()
+        return when {
+            pixels > 1920L * 1080L -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+            fps > 30 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
+        }
+    }
+
+    private fun createEncoder(
+        width: Int,
+        height: Int,
+        config: CameraStreamConfig,
+        callbackHandler: Handler
+    ): MediaCodec? {
         val mime = config.codec.mimeType
+        val iFrameSec = config.iFrameIntervalSec.coerceIn(1, 10)
+        val avcLevel = selectAvcLevel(width, height, config.fps)
         // Try Baseline Profile + CBR first for H.264 (guarantees max_num_reorder_frames=0 in SPS
         // so Windows/MediaTek decoders never hold B-frame reorder buffers), then safe fallbacks.
         val attempts = if (config.codec == VideoCodec.H264) {
@@ -200,6 +249,7 @@ class LowLatencyCamera(
             var mc: MediaCodec? = null
             try {
                 mc = MediaCodec.createEncoderByType(mime)
+                mc.setCallback(createCodecCallback(), callbackHandler)
                 val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                     setInteger(
                         MediaFormat.KEY_COLOR_FORMAT,
@@ -207,7 +257,7 @@ class LowLatencyCamera(
                     )
                     setInteger(MediaFormat.KEY_BIT_RATE, config.preset.bitrateBps)
                     setInteger(MediaFormat.KEY_FRAME_RATE, config.fps)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameSec)
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                     setInteger(MediaFormat.KEY_OPERATING_RATE, config.fps)
                     // 1-frame encoder pipeline depth (prevents MediaTek C2 lookahead buffering).
@@ -217,10 +267,7 @@ class LowLatencyCamera(
                             MediaFormat.KEY_PROFILE,
                             MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
                         )
-                        setInteger(
-                            MediaFormat.KEY_LEVEL,
-                            MediaCodecInfo.CodecProfileLevel.AVCLevel41
-                        )
+                        setInteger(MediaFormat.KEY_LEVEL, avcLevel)
                     }
                     if (bitrateMode >= 0) {
                         setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
@@ -235,8 +282,8 @@ class LowLatencyCamera(
                 mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 Log.i(
                     TAG,
-                    "Configured $mime ${width}x${height}@${config.fps} " +
-                        "bitrate=${config.preset.bitrateBps} mode=$bitrateMode baseline=$forceBaseline"
+                    "Configured async $mime ${width}x${height}@${config.fps} " +
+                        "bitrate=${config.preset.bitrateBps} gop=${iFrameSec}s mode=$bitrateMode baseline=$forceBaseline"
                 )
                 return mc
             } catch (e: Exception) {
@@ -245,6 +292,114 @@ class LowLatencyCamera(
             }
         }
         return null
+    }
+
+    private fun createCodecCallback(): MediaCodec.Callback = object : MediaCodec.Callback() {
+        override fun onInputBufferAvailable(codec: MediaCodec, index: Int) {
+            // Surface input mode: encoder pulls directly from Camera2 surface.
+        }
+
+        override fun onOutputBufferAvailable(
+            codec: MediaCodec,
+            index: Int,
+            info: MediaCodec.BufferInfo
+        ) {
+            if (!running || codec !== this@LowLatencyCamera.codec) {
+                runCatching { codec.releaseOutputBuffer(index, false) }
+                return
+            }
+            if (info.size <= 0) {
+                runCatching { codec.releaseOutputBuffer(index, false) }
+                return
+            }
+
+            var released = false
+            var totalLen = 0
+            var isConfig = false
+            var isKey = false
+            var tsUs = 0L
+
+            try {
+                val buf = codec.getOutputBuffer(index)
+                if (buf == null) {
+                    runCatching { codec.releaseOutputBuffer(index, false) }
+                    released = true
+                    return
+                }
+                buf.position(info.offset)
+                buf.limit(info.offset + info.size)
+
+                isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+                if (isConfig) {
+                    val cfgBytes = ByteArray(info.size)
+                    buf.get(cfgBytes)
+                    codecConfigBytes = cfgBytes
+                    runCatching { codec.releaseOutputBuffer(index, false) }
+                    released = true
+                    return
+                }
+
+                // Prepend cached SPS/PPS/VPS directly into reusable frameCopyBuf on keyframes.
+                val cfg = if (isKey) codecConfigBytes else null
+                var prefixLen = 0
+                if (cfg != null && cfg.isNotEmpty()) {
+                    var matches = info.size >= cfg.size
+                    if (matches) {
+                        for (i in cfg.indices) {
+                            if (buf.get(info.offset + i) != cfg[i]) {
+                                matches = false
+                                break
+                            }
+                        }
+                    }
+                    if (!matches) {
+                        prefixLen = cfg.size
+                    }
+                }
+
+                totalLen = prefixLen + info.size
+                if (frameCopyBuf.size < totalLen) {
+                    frameCopyBuf = ByteArray(totalLen)
+                }
+                if (prefixLen > 0 && cfg != null) {
+                    System.arraycopy(cfg, 0, frameCopyBuf, 0, prefixLen)
+                }
+                buf.get(frameCopyBuf, prefixLen, info.size)
+
+                // Release hardware encoder output buffer IMMEDIATELY before network encryption/I/O.
+                runCatching { codec.releaseOutputBuffer(index, false) }
+                released = true
+
+                tsUs = if (info.presentationTimeUs > 0L) {
+                    info.presentationTimeUs
+                } else {
+                    System.nanoTime() / 1000L
+                }
+            } catch (e: IllegalStateException) {
+                if (running) Log.w(TAG, "Encoder output buffer access failed", e)
+                return
+            } finally {
+                if (!released) {
+                    runCatching { codec.releaseOutputBuffer(index, false) }
+                }
+            }
+
+            if (running && !isConfig && totalLen > 0) {
+                onAccessUnit(frameCopyBuf, totalLen, tsUs, isKey, isHevcActive)
+            }
+        }
+
+        override fun onError(codec: MediaCodec, e: MediaCodec.CodecException) {
+            if (!running || codec !== this@LowLatencyCamera.codec) return
+            Log.e(TAG, "Async MediaCodec error (recoverable=${e.isRecoverable}, transient=${e.isTransient})", e)
+            onError("Hardware encoder error: ${e.diagnosticInfo}")
+        }
+
+        override fun onOutputFormatChanged(codec: MediaCodec, format: MediaFormat) {
+            Log.i(TAG, "Encoder output format: $format")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -317,6 +472,7 @@ class LowLatencyCamera(
                             addTarget(surface)
                             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                             set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                            applyLowLatencyIspToBuilder(this)
                             applyControlsToBuilder(this, config.torch, config.lockAeAf)
                         }
                         captureBuilder = builder
@@ -355,6 +511,51 @@ class LowLatencyCamera(
         } catch (e: Exception) {
             Log.e(TAG, "createCaptureSession failed", e)
             onError("Camera session creation failed: ${e.message}")
+        }
+    }
+
+    private fun applyLowLatencyIspToBuilder(builder: CaptureRequest.Builder) {
+        if (supportsVideoStabOff) {
+            runCatching {
+                builder.set(
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                )
+            }
+        }
+        if (supportsOpticalStabOff) {
+            runCatching {
+                builder.set(
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+                )
+            }
+        }
+        if (supportsNoiseReductionFast) {
+            runCatching {
+                builder.set(
+                    CaptureRequest.NOISE_REDUCTION_MODE,
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                )
+            }
+        }
+        if (supportsEdgeFast) {
+            runCatching {
+                builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+            }
+        }
+        if (supportsHotPixelFast) {
+            runCatching {
+                builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
+            }
+        }
+        if (supportsAberrationFast) {
+            runCatching {
+                builder.set(
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE,
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_FAST
+                )
+            }
         }
     }
 
@@ -423,75 +624,6 @@ class LowLatencyCamera(
         }
     }
 
-    private fun drainEncoderLoop(encoder: MediaCodec) {
-        val info = MediaCodec.BufferInfo()
-        while (running) {
-            val outIdx = try {
-                encoder.dequeueOutputBuffer(info, 10_000L)
-            } catch (e: IllegalStateException) {
-                if (running) Log.w(TAG, "Encoder dequeue failed", e)
-                break
-            }
-
-            when {
-                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
-                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    Log.i(TAG, "Encoder output format: ${encoder.outputFormat}")
-                }
-                outIdx >= 0 -> {
-                    try {
-                        val buf = encoder.getOutputBuffer(outIdx)
-                        if (buf != null && info.size > 0) {
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
-                            val bytes = ByteArray(info.size)
-                            buf.get(bytes)
-
-                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-
-                            if (isConfig) {
-                                codecConfigBytes = bytes
-                            } else {
-                                val accessUnit = if (isKey) {
-                                    prependCodecConfigIfMissing(bytes, codecConfigBytes)
-                                } else {
-                                    bytes
-                                }
-                                val tsUs = if (info.presentationTimeUs > 0L) {
-                                    info.presentationTimeUs
-                                } else {
-                                    System.nanoTime() / 1000L
-                                }
-                                onAccessUnit(accessUnit, tsUs, isKey, isHevcActive)
-                            }
-                        }
-                    } finally {
-                        runCatching { encoder.releaseOutputBuffer(outIdx, false) }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun prependCodecConfigIfMissing(frame: ByteArray, config: ByteArray?): ByteArray {
-        if (config == null || config.isEmpty()) return frame
-        if (frame.size >= config.size) {
-            var matches = true
-            for (i in config.indices) {
-                if (frame[i] != config[i]) {
-                    matches = false
-                    break
-                }
-            }
-            if (matches) return frame
-        }
-        val combined = ByteArray(config.size + frame.size)
-        System.arraycopy(config, 0, combined, 0, config.size)
-        System.arraycopy(frame, 0, combined, config.size, frame.size)
-        return combined
-    }
-
     private fun stopLocked() {
         running = false
         currentConfig = null
@@ -509,15 +641,18 @@ class LowLatencyCamera(
         val enc = codec
         codec = null
         runCatching { enc?.signalEndOfInputStream() }
-
-        val encThread = encoderThread
-        encoderThread = null
-        if (encThread != null && encThread !== Thread.currentThread()) {
-            runCatching { encThread.join(500L) }
-        }
-
         runCatching { enc?.stop() }
         runCatching { enc?.release() }
+
+        val encThread = codecThread
+        codecThread = null
+        codecHandler = null
+        runCatching {
+            encThread?.quitSafely()
+            if (encThread != null && encThread !== Thread.currentThread()) {
+                encThread.join(500L)
+            }
+        }
 
         val surface = inputSurface
         inputSurface = null

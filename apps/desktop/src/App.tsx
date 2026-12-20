@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AudioPanel } from './components/AudioPanel';
 import { CameraPanel } from './components/CameraPanel';
 import { LinkPanel } from './components/LinkPanel';
@@ -6,36 +6,56 @@ import { TelemetryStrip } from './components/TelemetryStrip';
 import { TopNavbar } from './components/TopNavbar';
 import { InteractiveGridBackground } from './components/ui/InteractiveGridBackground';
 import {
+  clearTrustedDevices,
   connectUsb,
   connectWifi,
   disconnect,
   discoverDevices,
-  getLatestPreviewFrame,
+  getAppSettings,
+  getLatestPreviewFrameRaw,
+  getLaunchOnStartup,
   getLocalPairingUri,
   getTelemetry,
+  hideToTray,
   isTauriRuntime,
   listPlaybackDevices,
+  listTrustedDevices,
   listVbcableSinks,
   runMicTest,
-  sendLatencyImpulse,
   setCameraConfig,
+  setLaunchOnStartup,
   setMicConfig,
   setOledBlackout,
+  setRunInBackground,
   setSpeakerConfig,
   subscribeTelemetry,
 } from './lib/tauriApi';
 import type {
+  AppSettings,
   AudioDeviceInfo,
   CameraConfigState,
   DiscoveredDevice,
   MicConfigState,
   SpeakerConfigState,
+  SystemSettingsState,
   TelemetrySnapshot,
+  TrustedDeviceInfo,
 } from './types/nectada';
+
+const GAIN_IPC_THROTTLE_MS = 50;
+const SETTINGS_PERSIST_DEBOUNCE_MS = 250;
+
+interface ThrottleSlot<T> {
+  lastSentAt: number;
+  timerId: number | null;
+  pending: T | null;
+}
 
 const INITIAL_TELEMETRY: TelemetrySnapshot = {
   connected: false,
+  encrypted: false,
   link_kind: null,
+  device_id: null,
   device_name: null,
   android_api: null,
   rtt_ms: 0,
@@ -67,6 +87,7 @@ interface SavedSettings {
   speaker: SpeakerConfigState;
   mic: MicConfigState;
   camera: CameraConfigState;
+  runInBackground: boolean;
 }
 
 const DEFAULT_SPEAKER: SpeakerConfigState = {
@@ -94,20 +115,58 @@ const DEFAULT_CAMERA: CameraConfigState = {
   lockAeAf: false,
 };
 
+function defaultSavedSettings(): SavedSettings {
+  return {
+    speaker: DEFAULT_SPEAKER,
+    mic: DEFAULT_MIC,
+    camera: DEFAULT_CAMERA,
+    runInBackground: true,
+  };
+}
+
+function fromAppSettings(raw: AppSettings): SavedSettings {
+  return {
+    speaker: {
+      enabled: raw.speaker.enabled,
+      deviceId: raw.speaker.device_id,
+      pcm24bit: raw.speaker.pcm_24bit,
+      latencyMode: raw.speaker.latency_mode,
+      gain: raw.speaker.gain,
+      syncWindowsVolume: raw.speaker.sync_windows_volume,
+    },
+    mic: {
+      enabled: raw.mic.enabled,
+      sinkDeviceId: raw.mic.sink_device_id,
+      gain: raw.mic.gain,
+      echoGuard: raw.mic.echo_guard,
+    },
+    camera: {
+      enabled: raw.camera.enabled,
+      preset: raw.camera.preset,
+      codec: raw.camera.codec,
+      lens: raw.camera.lens,
+      torch: raw.camera.torch,
+      lockAeAf: raw.camera.lock_ae_af,
+    },
+    runInBackground: raw.run_in_background,
+  };
+}
+
 function loadSavedSettings(): SavedSettings {
   try {
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) {
-      return { speaker: DEFAULT_SPEAKER, mic: DEFAULT_MIC, camera: DEFAULT_CAMERA };
+      return defaultSavedSettings();
     }
     const parsed = JSON.parse(raw) as Partial<SavedSettings>;
     return {
       speaker: { ...DEFAULT_SPEAKER, ...(parsed.speaker ?? {}) },
       mic: { ...DEFAULT_MIC, ...(parsed.mic ?? {}) },
       camera: { ...DEFAULT_CAMERA, ...(parsed.camera ?? {}) },
+      runInBackground: parsed.runInBackground ?? true,
     };
   } catch {
-    return { speaker: DEFAULT_SPEAKER, mic: DEFAULT_MIC, camera: DEFAULT_CAMERA };
+    return defaultSavedSettings();
   }
 }
 
@@ -120,37 +179,108 @@ function persistSettings(settings: SavedSettings): void {
 }
 
 export function App() {
-  const [initialSaved] = useState<SavedSettings>(() => loadSavedSettings());
+  const isMockBrowser = !isTauriRuntime();
+  const [initialSaved] = useState<SavedSettings>(() =>
+    isMockBrowser ? loadSavedSettings() : defaultSavedSettings()
+  );
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot>(INITIAL_TELEMETRY);
   const [playbackDevices, setPlaybackDevices] = useState<AudioDeviceInfo[]>([]);
   const [vbcableSinks, setVbcableSinks] = useState<AudioDeviceInfo[]>([]);
   const [devices, setDevices] = useState<DiscoveredDevice[]>([]);
+  const [trustedDevices, setTrustedDevices] = useState<TrustedDeviceInfo[]>([]);
   const [scanning, setScanning] = useState(false);
-  const [pairingUri, setPairingUri] = useState('nectada://127.0.0.1:49200?pin=4920');
+  const [pairingUri, setPairingUri] = useState('nectada://127.0.0.1:49200');
   const [ipcError, setIpcError] = useState<string | null>(null);
 
   const [speaker, setSpeaker] = useState<SpeakerConfigState>(initialSaved.speaker);
   const [mic, setMic] = useState<MicConfigState>(initialSaved.mic);
   const [camera, setCamera] = useState<CameraConfigState>(initialSaved.camera);
+  const [runInBackground, setRunInBackgroundState] = useState<boolean>(
+    initialSaved.runInBackground
+  );
+  const [launchOnStartup, setLaunchOnStartupState] = useState<boolean>(false);
+  const [windowActive, setWindowActive] = useState<boolean>(
+    () => typeof document === 'undefined' || (!document.hidden && document.hasFocus())
+  );
 
-  // Automatically remember current Speaker, Mic, and Camera settings as the default on next launch.
+  const speakerRef = useRef<SpeakerConfigState>(speaker);
+  const micRef = useRef<MicConfigState>(mic);
+  const launchOnStartupRef = useRef<boolean>(launchOnStartup);
+  const speakerThrottleRef = useRef<ThrottleSlot<SpeakerConfigState>>({
+    lastSentAt: 0,
+    timerId: null,
+    pending: null,
+  });
+  const micThrottleRef = useRef<ThrottleSlot<MicConfigState>>({
+    lastSentAt: 0,
+    timerId: null,
+    pending: null,
+  });
+  const isFirstPersistRef = useRef(true);
+
   useEffect(() => {
-    persistSettings({ speaker, mic, camera });
-  }, [speaker, mic, camera]);
+    speakerRef.current = speaker;
+  }, [speaker]);
 
-  const isMockBrowser = !isTauriRuntime();
+  useEffect(() => {
+    micRef.current = mic;
+  }, [mic]);
+
+  useEffect(() => {
+    launchOnStartupRef.current = launchOnStartup;
+  }, [launchOnStartup]);
+
+  // Pause CSS animations whenever the window loses focus or is hidden (0% idle GPU work in games).
+  useEffect(() => {
+    const syncActivity = () => {
+      setWindowActive(!document.hidden && document.hasFocus());
+    };
+    window.addEventListener('focus', syncActivity);
+    window.addEventListener('blur', syncActivity);
+    document.addEventListener('visibilitychange', syncActivity);
+    return () => {
+      window.removeEventListener('focus', syncActivity);
+      window.removeEventListener('blur', syncActivity);
+      document.removeEventListener('visibilitychange', syncActivity);
+    };
+  }, []);
+
+  // Cleanup any pending gain throttle timers on unmount.
+  useEffect(() => {
+    const spkSlot = speakerThrottleRef.current;
+    const micSlot = micThrottleRef.current;
+    return () => {
+      if (spkSlot.timerId !== null) window.clearTimeout(spkSlot.timerId);
+      if (micSlot.timerId !== null) window.clearTimeout(micSlot.timerId);
+    };
+  }, []);
+
+  // Browser-preview-only localStorage fallback (in Tauri mode, Rust persists settings atomically).
+  useEffect(() => {
+    if (!isMockBrowser) return;
+    if (isFirstPersistRef.current) {
+      isFirstPersistRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      persistSettings({ speaker, mic, camera, runInBackground });
+    }, SETTINGS_PERSIST_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [isMockBrowser, speaker, mic, camera, runInBackground]);
 
   const refreshDevices = useCallback(async () => {
     setScanning(true);
     try {
-      const [found, playback, sinks] = await Promise.all([
+      const [found, playback, sinks, trusted] = await Promise.all([
         discoverDevices(),
         listPlaybackDevices(),
         listVbcableSinks(),
+        listTrustedDevices(),
       ]);
       setDevices(found);
       setPlaybackDevices(playback);
       setVbcableSinks(sinks);
+      setTrustedDevices(trusted);
       setMic((prev) => {
         if (sinks.length === 0) return prev;
         const stillValid = prev.sinkDeviceId && sinks.some((s) => s.id === prev.sinkDeviceId);
@@ -167,12 +297,6 @@ export function App() {
     let unlisten: (() => void) | undefined;
     let mounted = true;
 
-    getTelemetry()
-      .then((snap) => {
-        if (mounted) setTelemetry(snap);
-      })
-      .catch(() => {});
-
     subscribeTelemetry((snap) => {
       if (mounted) setTelemetry(snap);
     }).then((fn) => {
@@ -180,16 +304,64 @@ export function App() {
       else fn();
     });
 
-    refreshDevices();
-    // Push saved settings into Rust engine on startup so your last config applies immediately on connect.
-    void setSpeakerConfig(initialSaved.speaker).catch(() => {});
-    void setMicConfig(initialSaved.mic).catch(() => {
-      // If saved mic sink conflicts or VB-Cable is unavailable on startup, safely revert enabled flag.
-      if (initialSaved.mic.enabled) {
-        setMic((prev) => ({ ...prev, enabled: false }));
-      }
-    });
-    void setCameraConfig(initialSaved.camera).catch(() => {});
+    if (isTauriRuntime()) {
+      // Rust engine is the single source of truth so reopening a destroyed tray window
+      // reflects live persisted settings immediately without stale localStorage state.
+      getAppSettings()
+        .then((raw) => {
+          if (!mounted) return;
+          const hydrated = fromAppSettings(raw);
+          speakerRef.current = hydrated.speaker;
+          micRef.current = hydrated.mic;
+          setSpeaker(hydrated.speaker);
+          setMic(hydrated.mic);
+          setCamera(hydrated.camera);
+          setRunInBackgroundState(hydrated.runInBackground);
+        })
+        .catch(() => {});
+    } else {
+      // Browser-preview mock mode: hydrate mock engine from localStorage.
+      void setSpeakerConfig(initialSaved.speaker).catch(() => {});
+      void setMicConfig(initialSaved.mic).catch(() => {
+        if (initialSaved.mic.enabled) {
+          setMic((prev) => ({ ...prev, enabled: false }));
+        }
+      });
+      void setCameraConfig(initialSaved.camera).catch(() => {});
+      void setRunInBackground(initialSaved.runInBackground).catch(() => {});
+    }
+
+    getTelemetry()
+      .then((snap) => {
+        if (!mounted) return;
+        setTelemetry(snap);
+        if (!snap.connected) {
+          void refreshDevices();
+        } else {
+          // Already connected (e.g. reopened tray UI while gaming): skip adb.exe + 800 ms mDNS scan.
+          void Promise.all([
+            listPlaybackDevices(),
+            listVbcableSinks(),
+            listTrustedDevices(),
+          ])
+            .then(([playback, sinks, trusted]) => {
+              if (!mounted) return;
+              setPlaybackDevices(playback);
+              setVbcableSinks(sinks);
+              setTrustedDevices(trusted);
+            })
+            .catch(() => {});
+        }
+      })
+      .catch(() => {
+        if (mounted) void refreshDevices();
+      });
+
+    getLaunchOnStartup()
+      .then((enabled) => {
+        if (mounted) setLaunchOnStartupState(enabled);
+      })
+      .catch(() => {});
     getLocalPairingUri()
       .then((uri) => {
         if (mounted) setPairingUri(uri);
@@ -200,31 +372,109 @@ export function App() {
       mounted = false;
       unlisten?.();
     };
-  }, [refreshDevices]);
+  }, [initialSaved, refreshDevices]);
 
-  const handleSpeakerChange = async (next: SpeakerConfigState) => {
+  const handleSpeakerChange = useCallback((next: SpeakerConfigState) => {
+    const prev = speakerRef.current;
+    speakerRef.current = next;
     setSpeaker(next);
     setIpcError(null);
-    try {
-      await setSpeakerConfig(next);
-    } catch (err) {
-      setIpcError(err instanceof Error ? err.message : String(err));
-    }
-  };
 
-  const handleMicChange = async (next: MicConfigState) => {
-    const prev = mic;
+    const gainOnly =
+      prev.enabled === next.enabled &&
+      prev.deviceId === next.deviceId &&
+      prev.pcm24bit === next.pcm24bit &&
+      prev.latencyMode === next.latencyMode &&
+      prev.syncWindowsVolume === next.syncWindowsVolume &&
+      prev.gain !== next.gain;
+
+    const slot = speakerThrottleRef.current;
+    const sendNow = (cfg: SpeakerConfigState) => {
+      slot.lastSentAt = performance.now();
+      void setSpeakerConfig(cfg).catch((err) => {
+        setIpcError(err instanceof Error ? err.message : String(err));
+      });
+    };
+
+    if (!gainOnly) {
+      if (slot.timerId !== null) {
+        window.clearTimeout(slot.timerId);
+        slot.timerId = null;
+      }
+      slot.pending = null;
+      sendNow(next);
+      return;
+    }
+
+    const elapsed = performance.now() - slot.lastSentAt;
+    if (elapsed >= GAIN_IPC_THROTTLE_MS && slot.timerId === null) {
+      sendNow(next);
+    } else {
+      slot.pending = next;
+      if (slot.timerId === null) {
+        const delay = Math.max(0, GAIN_IPC_THROTTLE_MS - elapsed);
+        slot.timerId = window.setTimeout(() => {
+          slot.timerId = null;
+          const cfg = slot.pending;
+          slot.pending = null;
+          if (cfg) sendNow(cfg);
+        }, delay);
+      }
+    }
+  }, []);
+
+  const handleMicChange = useCallback((next: MicConfigState) => {
+    const prev = micRef.current;
+    micRef.current = next;
     setMic(next);
     setIpcError(null);
-    try {
-      await setMicConfig(next);
-    } catch (err) {
-      setMic(prev);
-      setIpcError(err instanceof Error ? err.message : String(err));
-    }
-  };
 
-  const handleCameraChange = async (next: CameraConfigState) => {
+    const gainOnly =
+      prev.enabled === next.enabled &&
+      prev.sinkDeviceId === next.sinkDeviceId &&
+      prev.echoGuard === next.echoGuard &&
+      prev.gain !== next.gain;
+
+    const slot = micThrottleRef.current;
+    const sendNow = (cfg: MicConfigState, rollbackTo: MicConfigState | null) => {
+      slot.lastSentAt = performance.now();
+      void setMicConfig(cfg).catch((err) => {
+        if (rollbackTo) {
+          micRef.current = rollbackTo;
+          setMic(rollbackTo);
+        }
+        setIpcError(err instanceof Error ? err.message : String(err));
+      });
+    };
+
+    if (!gainOnly) {
+      if (slot.timerId !== null) {
+        window.clearTimeout(slot.timerId);
+        slot.timerId = null;
+      }
+      slot.pending = null;
+      sendNow(next, prev);
+      return;
+    }
+
+    const elapsed = performance.now() - slot.lastSentAt;
+    if (elapsed >= GAIN_IPC_THROTTLE_MS && slot.timerId === null) {
+      sendNow(next, null);
+    } else {
+      slot.pending = next;
+      if (slot.timerId === null) {
+        const delay = Math.max(0, GAIN_IPC_THROTTLE_MS - elapsed);
+        slot.timerId = window.setTimeout(() => {
+          slot.timerId = null;
+          const cfg = slot.pending;
+          slot.pending = null;
+          if (cfg) sendNow(cfg, null);
+        }, delay);
+      }
+    }
+  }, []);
+
+  const handleCameraChange = useCallback(async (next: CameraConfigState) => {
     setCamera(next);
     setIpcError(null);
     try {
@@ -232,21 +482,36 @@ export function App() {
     } catch (err) {
       setIpcError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, []);
 
-  const handleConnectUsb = async (serial: string | null) => {
+  const handleConnectUsb = useCallback(async (serial: string | null, pairingPin: string | null) => {
     setIpcError(null);
-    await connectUsb(serial);
+    await connectUsb(serial, pairingPin);
     setTelemetry(await getTelemetry());
-  };
+    setTrustedDevices(await listTrustedDevices());
+  }, []);
 
-  const handleConnectWifi = async (host: string, port: number) => {
+  const handleConnectWifi = useCallback(
+    async (host: string, port: number, pairingPin: string | null) => {
+      setIpcError(null);
+      await connectWifi(host, port, pairingPin);
+      setTelemetry(await getTelemetry());
+      setTrustedDevices(await listTrustedDevices());
+    },
+    []
+  );
+
+  const handleClearTrusted = useCallback(async () => {
     setIpcError(null);
-    await connectWifi(host, port);
-    setTelemetry(await getTelemetry());
-  };
+    try {
+      await clearTrustedDevices();
+      setTrustedDevices([]);
+    } catch (err) {
+      setIpcError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
 
-  const handleDisconnect = async () => {
+  const handleDisconnect = useCallback(async () => {
     setIpcError(null);
     try {
       await disconnect();
@@ -254,9 +519,9 @@ export function App() {
     } catch (err) {
       setIpcError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, []);
 
-  const handleToggleOled = async (next: boolean) => {
+  const handleToggleOled = useCallback(async (next: boolean) => {
     setIpcError(null);
     try {
       await setOledBlackout(next);
@@ -264,40 +529,88 @@ export function App() {
     } catch (err) {
       setIpcError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, []);
 
-  const handleRunMicTest = async () => {
+  const handleRunMicTest = useCallback(async () => {
     setIpcError(null);
     try {
       await runMicTest();
     } catch (err) {
       setIpcError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, []);
 
-  const handleOpenQr = async () => {
+  const handleOpenQr = useCallback(async () => {
     try {
       setPairingUri(await getLocalPairingUri());
     } catch (err) {
       setIpcError(err instanceof Error ? err.message : String(err));
     }
-  };
+  }, []);
+
+  const handleToggleRunInBackground = useCallback(async (next: boolean) => {
+    setRunInBackgroundState(next);
+    setIpcError(null);
+    try {
+      await setRunInBackground(next);
+    } catch (err) {
+      setIpcError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleToggleLaunchOnStartup = useCallback(async (next: boolean) => {
+    const prev = launchOnStartupRef.current;
+    launchOnStartupRef.current = next;
+    setLaunchOnStartupState(next);
+    setIpcError(null);
+    try {
+      await setLaunchOnStartup(next);
+    } catch (err) {
+      launchOnStartupRef.current = prev;
+      setLaunchOnStartupState(prev);
+      setIpcError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleHideToTray = useCallback(async () => {
+    try {
+      await hideToTray();
+    } catch (err) {
+      setIpcError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const systemSettings: SystemSettingsState = useMemo(
+    () => ({
+      runInBackground,
+      launchOnStartup,
+    }),
+    [runInBackground, launchOnStartup]
+  );
 
   const activeError = ipcError;
 
   return (
-    <div className="relative min-h-screen flex flex-col bg-[#f5f5f7] text-[#18181b]">
+    <div
+      className={`relative min-h-screen flex flex-col bg-[#f5f5f7] text-[#18181b]${
+        windowActive ? '' : ' window-inactive'
+      }`}
+    >
       <InteractiveGridBackground />
 
       <div className="relative z-10 flex flex-1 flex-col">
         <TopNavbar
           telemetry={telemetry}
           isMockBrowser={isMockBrowser}
+          systemSettings={systemSettings}
           onToggleOledBlackout={handleToggleOled}
           onDisconnect={handleDisconnect}
+          onToggleRunInBackground={handleToggleRunInBackground}
+          onToggleLaunchOnStartup={handleToggleLaunchOnStartup}
+          onHideToTray={handleHideToTray}
         />
 
-        <TelemetryStrip telemetry={telemetry} onPingImpulse={sendLatencyImpulse} />
+        <TelemetryStrip telemetry={telemetry} />
 
         {activeError && (
           <div
@@ -323,11 +636,13 @@ export function App() {
               <LinkPanel
                 telemetry={telemetry}
                 devices={devices}
+                trustedDevices={trustedDevices}
                 scanning={scanning}
                 pairingUri={pairingUri}
                 onScan={refreshDevices}
                 onConnectUsb={handleConnectUsb}
                 onConnectWifi={handleConnectWifi}
+                onClearTrusted={handleClearTrusted}
                 onOpenQrRequest={handleOpenQr}
               />
 
@@ -348,7 +663,7 @@ export function App() {
                 telemetry={telemetry}
                 camera={camera}
                 onCameraChange={handleCameraChange}
-                fetchPreviewFrame={getLatestPreviewFrame}
+                fetchPreviewFrame={getLatestPreviewFrameRaw}
               />
             </div>
           </div>

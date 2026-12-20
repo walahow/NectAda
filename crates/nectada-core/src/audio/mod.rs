@@ -10,6 +10,37 @@ pub mod wasapi_capture;
 #[cfg(windows)]
 pub mod wasapi_render;
 
+/// RAII guard registering the current thread with Windows MMCSS (`"Pro Audio"`) for
+/// low-jitter real-time audio scheduling, reverting cleanly on drop.
+#[cfg(windows)]
+pub struct MmcssGuard {
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+#[cfg(windows)]
+impl MmcssGuard {
+    pub fn enter_pro_audio() -> Self {
+        use windows::core::w;
+        use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
+        let mut task_index = 0u32;
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) }
+            .ok()
+            .filter(|h| !h.is_invalid());
+        Self { handle }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = windows::Win32::System::Threading::AvRevertMmThreadCharacteristics(h);
+            }
+        }
+    }
+}
+
 /// Source/sink sample encoding formats encountered in Windows WASAPI shared mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PcmFormat {

@@ -1,3 +1,5 @@
+import { memo } from 'react';
+
 interface VuMeterProps {
   label: string;
   level: number; // linear peak 0.0 to 1.0
@@ -6,12 +8,23 @@ interface VuMeterProps {
 }
 
 const MIN_DB = -54;
+const DEFAULT_SEGMENTS = Array.from({ length: 24 }, (_, i) => i);
+const SEGMENT_CACHE = new Map<number, number[]>([[24, DEFAULT_SEGMENTS]]);
+
+function getSegmentIndices(count: number): number[] {
+  let cached = SEGMENT_CACHE.get(count);
+  if (!cached) {
+    cached = Array.from({ length: count }, (_, i) => i);
+    SEGMENT_CACHE.set(count, cached);
+  }
+  return cached;
+}
 
 /**
  * Segmented architectural VU meter scaled logarithmically in dBFS (-54 dB .. 0 dB)
  * with emerald nominal zone, amber hot zone (-12..-3 dB), and red peak zone (> -3 dB).
  */
-export function VuMeter({
+export const VuMeter = memo(function VuMeter({
   label,
   level,
   segments = 24,
@@ -23,6 +36,7 @@ export function VuMeter({
   const litCount = Math.round(norm * segments);
   const pct = Math.round(norm * 100);
   const readout = !active ? 'MUTE' : linear <= 1e-4 ? '-∞' : `${Math.round(db)}dB`;
+  const indices = segments === 24 ? DEFAULT_SEGMENTS : getSegmentIndices(segments);
 
   return (
     <div className="flex items-center gap-2">
@@ -39,7 +53,7 @@ export function VuMeter({
         className="grid flex-1 gap-[2px] border border-zinc-200 bg-zinc-100 p-[2px]"
         style={{ gridTemplateColumns: `repeat(${segments}, minmax(0, 1fr))` }}
       >
-        {Array.from({ length: segments }, (_, i) => {
+        {indices.map((i) => {
           const lit = i < litCount;
           const ratio = (i + 1) / segments;
           let color = 'bg-zinc-200';
@@ -56,4 +70,4 @@ export function VuMeter({
       </span>
     </div>
   );
-}
+});

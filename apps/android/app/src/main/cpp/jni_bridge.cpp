@@ -99,14 +99,47 @@ Java_com_nectada_audio_AudioBridge_nativeReadMicPcm(JNIEnv* env,
     const jint activeCh = std::max(engine().getMicChannels(), 1);
     const jint maxBytes = env->GetArrayLength(outBytes);
     const jint requestedBytes = framesRequested * activeCh * 2;
-    if (requestedBytes > maxBytes || requestedBytes > 4096) return 0;
+    if (requestedBytes <= 0 || requestedBytes > maxBytes || requestedBytes > 4096) return 0;
 
-    int16_t stackSamples[2048]{};
+    int16_t stackSamples[2048];
     const int32_t framesRead = engine().readMicPcm(stackSamples, framesRequested);
     if (framesRead <= 0) return 0;
 
     const jint bytesRead = framesRead * activeCh * 2;
     env->SetByteArrayRegion(outBytes, 0, bytesRead, reinterpret_cast<const jbyte*>(stackSamples));
+    return framesRead;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_nectada_audio_AudioBridge_nativeWaitAndReadMicPcm(JNIEnv* env,
+                                                           jobject /*thiz*/,
+                                                           jbyteArray outBytes,
+                                                           jint dstOffset,
+                                                           jint maxFrames,
+                                                           jint timeoutMs) {
+    if (!outBytes || dstOffset < 0 || maxFrames <= 0) return 0;
+    const jint maxBytes = env->GetArrayLength(outBytes);
+    if (dstOffset >= maxBytes) return 0;
+
+    // Worst-case 2-channel check up front; actual activeCh is returned by waitAndReadMicPcm.
+    const jint activeChHint = std::max(engine().getMicChannels(), 1);
+    const jint requestedBytesHint = maxFrames * activeChHint * 2;
+    if (requestedBytesHint <= 0 || requestedBytesHint > 4096 ||
+        dstOffset > maxBytes - requestedBytesHint) {
+        return 0;
+    }
+
+    int16_t stackSamples[2048];
+    int32_t readCh = activeChHint;
+    const int32_t framesRead =
+        engine().waitAndReadMicPcm(stackSamples, maxFrames, timeoutMs, &readCh);
+    if (framesRead <= 0) return 0;
+
+    const jint bytesRead = framesRead * std::max(readCh, 1) * 2;
+    if (bytesRead <= 0 || bytesRead > 4096 || dstOffset > maxBytes - bytesRead) return 0;
+
+    env->SetByteArrayRegion(outBytes, dstOffset, bytesRead,
+                            reinterpret_cast<const jbyte*>(stackSamples));
     return framesRead;
 }
 

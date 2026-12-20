@@ -14,11 +14,25 @@ add_library(nectada_audio SHARED
 
 target_include_directories(nectada_audio PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
+target_compile_options(nectada_audio PRIVATE
+    -fno-math-errno
+    -fno-trapping-math
+    -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
+    -flto=thin
+    $<$<NOT:$<CONFIG:Debug>>:-DNDEBUG>
+)
+
 target_link_libraries(nectada_audio
     oboe::oboe
     log
     android
 )
 
-# Ensure 16 KB page-size alignment for Android 15/16 devices
-target_link_options(nectada_audio PRIVATE "-Wl,-z,max-page-size=16384")
+# Ensure 16 KB page-size alignment for Android 15/16 devices + ThinLTO & dead-code stripping
+target_link_options(nectada_audio PRIVATE
+    "-Wl,-z,max-page-size=16384"
+    "-Wl,--gc-sections"
+    "-flto=thin"
+)

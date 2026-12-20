@@ -9,14 +9,18 @@ use anyhow::{Context, Result};
 use nectada_proto::AUDIO_SAMPLE_RATE;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
-use windows::core::{GUID, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+};
 use windows::Win32::Media::Audio::{
-    eRender, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
-    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
+    eConsole, eMultimedia, eRender, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+    IMMDevice, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
@@ -28,11 +32,147 @@ use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
-use super::{compute_stereo_peaks, convert_to_stereo_f32, generate_impulse_click, AudioPacketizer, LinearResampler, PcmFormat};
+use super::{
+    compute_stereo_peaks, convert_to_stereo_f32, generate_impulse_click, AudioPacketizer,
+    LinearResampler, MmcssGuard, PcmFormat,
+};
 use crate::AudioDeviceInfo;
 
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+/// Send normal silent packets for 200 ms (50 × 4 ms) so the phone buffer tails cleanly to zero.
+const SILENCE_DTX_HOLD_PACKETS: u32 = 50;
+/// During sustained silence (> 200 ms), emit 1 lightweight silent keepalive every 100 ms (25 × 4 ms).
+const SILENCE_DTX_KEEPALIVE_EVERY: u32 = 25;
+
+#[inline]
+fn scalar_to_gain(scalar: f32) -> f32 {
+    let s = scalar.clamp(0.0, 1.0);
+    if s <= 0.001 {
+        0.0
+    } else {
+        (s * s).clamp(0.0, 1.0)
+    }
+}
+
+/// Lock-free atomic state updated instantaneously by Windows Core Audio `IAudioEndpointVolumeCallback`.
+struct EndpointVolumeState {
+    gain_bits: AtomicU32,
+    muted: AtomicBool,
+}
+
+impl EndpointVolumeState {
+    fn new(gain: f32, muted: bool) -> Self {
+        Self {
+            gain_bits: AtomicU32::new(gain.to_bits()),
+            muted: AtomicBool::new(muted),
+        }
+    }
+
+    #[inline]
+    fn current_gain(&self) -> f32 {
+        if self.muted.load(Ordering::Acquire) {
+            0.0
+        } else {
+            f32::from_bits(self.gain_bits.load(Ordering::Acquire))
+        }
+    }
+}
+
+#[windows_core::implement(IAudioEndpointVolumeCallback)]
+struct EndpointVolumeCallback {
+    state: Arc<EndpointVolumeState>,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for EndpointVolumeCallback_Impl {
+    fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows_core::Result<()> {
+        if !pnotify.is_null() {
+            let data = unsafe { &*pnotify };
+            self.state
+                .muted
+                .store(data.bMuted.as_bool(), Ordering::Release);
+            let gain = scalar_to_gain(data.fMasterVolume);
+            self.state
+                .gain_bits
+                .store(gain.to_bits(), Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+struct VolumeCallbackGuard {
+    endpoint_vol: IAudioEndpointVolume,
+    callback: IAudioEndpointVolumeCallback,
+}
+
+impl Drop for VolumeCallbackGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self
+                .endpoint_vol
+                .UnregisterControlChangeNotify(&self.callback);
+        }
+    }
+}
+
+#[windows_core::implement(IMMNotificationClient)]
+struct DefaultDeviceNotifier {
+    default_changed: Arc<AtomicBool>,
+}
+
+impl IMMNotificationClient_Impl for DefaultDeviceNotifier_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _dwnewstate: DEVICE_STATE,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _pwstrdeviceid: &PCWSTR) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _pwstrdefaultdeviceid: &PCWSTR,
+    ) -> windows_core::Result<()> {
+        if flow == eRender && (role == eConsole || role == eMultimedia) {
+            self.default_changed.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(
+        &self,
+        _pwstrdeviceid: &PCWSTR,
+        _key: &PROPERTYKEY,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+}
+
+struct EndpointNotifGuard {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+}
+
+impl Drop for EndpointNotifGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self
+                .enumerator
+                .UnregisterEndpointNotificationCallback(&self.client);
+        }
+    }
+}
 
 /// Ensure COM is initialized on the current thread and uninitialized on drop (if we initialized it).
 struct ComGuard(bool);
@@ -277,10 +417,39 @@ fn run_capture_loop(
     stop_flag: Arc<AtomicBool>,
 ) -> Result<()> {
     let _com = ComGuard::init_mta();
+    let _mmcss = MmcssGuard::enter_pro_audio();
     let follow_default = device_id.map_or(true, str::is_empty);
 
+    // Register IMMNotificationClient once for event-driven default playback tracking (0 polling RPCs).
+    let default_changed = Arc::new(AtomicBool::new(false));
+    let _notif_guard = if follow_default {
+        unsafe {
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .ok()
+                .and_then(|enumerator| {
+                    let client: IMMNotificationClient = DefaultDeviceNotifier {
+                        default_changed: Arc::clone(&default_changed),
+                    }
+                    .into();
+                    enumerator
+                        .RegisterEndpointNotificationCallback(&client)
+                        .ok()
+                        .map(|()| EndpointNotifGuard { enumerator, client })
+                })
+        }
+    } else {
+        None
+    };
+
     while !stop_flag.load(Ordering::Acquire) {
-        match run_capture_once(device_id, follow_default, &tx, &shared, &stop_flag) {
+        match run_capture_once(
+            device_id,
+            follow_default,
+            &default_changed,
+            &tx,
+            &shared,
+            &stop_flag,
+        ) {
             Ok(true) => {
                 // Default Windows playback device changed — immediately reopen on the new device!
                 info!("Windows default playback device changed; switching WASAPI loopback...");
@@ -298,16 +467,16 @@ fn run_capture_loop(
 fn run_capture_once(
     device_id: Option<&str>,
     follow_default: bool,
+    default_changed: &AtomicBool,
     tx: &mpsc::Sender<Vec<f32>>,
     shared: &Arc<CaptureSharedState>,
     stop_flag: &Arc<AtomicBool>,
 ) -> Result<bool> {
     unsafe {
+        // Clear pending notification BEFORE opening the device so any switch during open isn't lost.
+        default_changed.store(false, Ordering::Release);
+
         let device = find_render_device(device_id)?;
-        let active_dev_id = device
-            .GetId()
-            .map(|p| read_pwstr_and_free(p))
-            .unwrap_or_default();
         let dev_name = device_friendly_name(&device);
 
         let audio_client: IAudioClient = device
@@ -327,8 +496,8 @@ fn run_capture_once(
         };
         let frame_bytes = ((*mix_fmt).nBlockAlign) as usize;
 
-        // Pure WASAPI loopback with 2 ms high-resolution timer polling (Microsoft/OBS pattern).
-        // EVENTCALLBACK is unreliable/unsupported with LOOPBACK on many Windows 10/11 drivers.
+        // Pure WASAPI loopback with 4 ms high-resolution timer polling (matches 4 ms packet cadence;
+        // EVENTCALLBACK is unreliable/unsupported with LOOPBACK on many Windows 10/11 drivers).
         let init_res = audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -369,13 +538,27 @@ fn run_capture_once(
         )
         .or_else(|_| CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS.0))
         .context("CreateWaitableTimerExW failed")?;
-        let due = -20_000i64; // 2.0 ms relative (100 ns units)
-        SetWaitableTimer(wait_handle, &due, 2, None, None, false)
+        let due = -40_000i64; // 4.0 ms relative (100 ns units) — 250 Hz cadence
+        SetWaitableTimer(wait_handle, &due, 4, None, None, false)
             .context("SetWaitableTimer failed")?;
 
-        // Optional Windows endpoint volume interface so PC taskbar volume & mute control phone volume.
+        // Event-driven Windows endpoint volume callback (0 COM RPCs/sec in steady state).
         let endpoint_vol: Option<IAudioEndpointVolume> =
             device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok();
+        let (init_gain, init_muted) = read_initial_endpoint_volume(endpoint_vol.as_ref());
+        let vol_state = Arc::new(EndpointVolumeState::new(init_gain, init_muted));
+        let _vol_guard = endpoint_vol.and_then(|ev| {
+            let cb: IAudioEndpointVolumeCallback = EndpointVolumeCallback {
+                state: Arc::clone(&vol_state),
+            }
+            .into();
+            ev.RegisterControlChangeNotify(&cb)
+                .ok()
+                .map(|()| VolumeCallbackGuard {
+                    endpoint_vol: ev,
+                    callback: cb,
+                })
+        });
 
         let capture_client: IAudioCaptureClient = audio_client
             .GetService()
@@ -385,9 +568,9 @@ fn run_capture_once(
             .context("IAudioClient::Start failed")?;
 
         info!(
-            "WASAPI loopback started on '{dev_name}' ({in_rate} Hz, {channels} ch, {format:?}, keepalive={}, vol_sync={})",
+            "WASAPI loopback started on '{dev_name}' ({in_rate} Hz, {channels} ch, {format:?}, keepalive={}, vol_sync_cb={})",
             silent_keepalive.is_some(),
-            endpoint_vol.is_some()
+            _vol_guard.is_some()
         );
 
         let mut resampler = LinearResampler::new(in_rate, AUDIO_SAMPLE_RATE);
@@ -396,46 +579,32 @@ fn run_capture_once(
         let mut stereo_48k = Vec::with_capacity(2048);
         let mut impulse_queue: Vec<f32> = Vec::new();
         let mut impulse_cursor = 0usize;
-        let mut target_win_vol = 1.0f32;
-        let mut smooth_win_vol = 1.0f32;
-        let mut vol_poll_div = 0u32;
-        let mut default_check_div = 0u32;
+        let mut smooth_win_vol = if shared.sync_windows_volume.load(Ordering::Relaxed) {
+            vol_state.current_gain()
+        } else {
+            1.0
+        };
+        let mut consecutive_silent_packets = 0u32;
         let mut switched_default = false;
 
         while !stop_flag.load(Ordering::Acquire) {
             let _ = WaitForSingleObject(wait_handle, 10);
 
-            // When following System Default Playback, check every ~500 ms if the user switched
-            // the Windows taskbar output device so loopback follows automatically.
-            if follow_default {
-                default_check_div += 1;
-                if default_check_div >= 250 {
-                    default_check_div = 0;
-                    if let Ok(cur_def) = find_render_device(None) {
-                        if let Ok(cur_id_ptr) = cur_def.GetId() {
-                            let cur_id = read_pwstr_and_free(cur_id_ptr);
-                            if !cur_id.is_empty() && cur_id != active_dev_id {
-                                switched_default = true;
-                                break;
-                            }
-                        }
-                    }
-                }
+            if follow_default && default_changed.swap(false, Ordering::AcqRel) {
+                switched_default = true;
+                break;
             }
 
-            // Poll Windows master volume & mute at ~60 Hz (every 8th 2ms wakeup).
-            if vol_poll_div == 0 {
-                target_win_vol = if shared.sync_windows_volume.load(Ordering::Relaxed) {
-                    read_endpoint_volume_gain(endpoint_vol.as_ref())
-                } else {
-                    1.0
-                };
-            }
-            vol_poll_div = (vol_poll_div + 1) & 7;
+            let target_win_vol = if shared.sync_windows_volume.load(Ordering::Relaxed) {
+                vol_state.current_gain()
+            } else {
+                1.0
+            };
 
             if shared.pending_impulse.swap(false, Ordering::AcqRel) {
                 impulse_queue = generate_impulse_click();
                 impulse_cursor = 0;
+                consecutive_silent_packets = 0;
             }
 
             loop {
@@ -455,10 +624,13 @@ fn run_capture_once(
                     break;
                 }
 
+                let is_silent_buf = (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0
+                    || data_ptr.is_null();
                 stereo_in.clear();
-                if (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
+                if is_silent_buf {
                     stereo_in.resize(num_frames as usize * 2, 0.0);
                 } else {
+                    consecutive_silent_packets = 0;
                     let byte_len = num_frames as usize * frame_bytes;
                     let raw = std::slice::from_raw_parts(data_ptr, byte_len);
                     convert_to_stereo_f32(raw, channels, format, &mut stereo_in);
@@ -470,6 +642,24 @@ fn run_capture_once(
                 resampler.process_stereo(&stereo_in, &mut stereo_48k);
 
                 packetizer.push_stereo(&stereo_48k, |pkt| {
+                    let has_impulse = impulse_cursor < impulse_queue.len();
+                    if is_silent_buf && !has_impulse {
+                        consecutive_silent_packets = consecutive_silent_packets.saturating_add(1);
+                        if consecutive_silent_packets > SILENCE_DTX_HOLD_PACKETS {
+                            smooth_win_vol = target_win_vol;
+                            shared.peak_l_bits.store(0, Ordering::Relaxed);
+                            shared.peak_r_bits.store(0, Ordering::Relaxed);
+                            if (consecutive_silent_packets - SILENCE_DTX_HOLD_PACKETS)
+                                % SILENCE_DTX_KEEPALIVE_EVERY
+                                != 0
+                            {
+                                return;
+                            }
+                        }
+                    } else {
+                        consecutive_silent_packets = 0;
+                    }
+
                     let mut frame = pkt.to_vec();
                     // Apply click-free smoothed Windows master volume/mute taper.
                     if (smooth_win_vol - 1.0).abs() > 1e-4 || (target_win_vol - 1.0).abs() > 1e-4 {
@@ -483,7 +673,8 @@ fn run_capture_once(
                         let rem = impulse_queue.len() - impulse_cursor;
                         let n = rem.min(frame.len());
                         for i in 0..n {
-                            frame[i] = (frame[i] + impulse_queue[impulse_cursor + i]).clamp(-1.0, 1.0);
+                            frame[i] =
+                                (frame[i] + impulse_queue[impulse_cursor + i]).clamp(-1.0, 1.0);
                         }
                         impulse_cursor += n;
                     }
@@ -505,23 +696,14 @@ fn run_capture_once(
     }
 }
 
-/// Read the current Windows endpoint master volume (using Windows' dB taper) & mute state.
-unsafe fn read_endpoint_volume_gain(ev: Option<&IAudioEndpointVolume>) -> f32 {
+/// Read initial Windows endpoint master volume & mute state once upon opening the device.
+unsafe fn read_initial_endpoint_volume(ev: Option<&IAudioEndpointVolume>) -> (f32, bool) {
     let Some(ev) = ev else {
-        return 1.0;
+        return (1.0, false);
     };
-    if ev.GetMute().map(|b| b.as_bool()).unwrap_or(false) {
-        return 0.0;
-    }
+    let muted = ev.GetMute().map(|b| b.as_bool()).unwrap_or(false);
     let scalar = ev.GetMasterVolumeLevelScalar().unwrap_or(1.0);
-    if scalar <= 0.001 {
-        return 0.0;
-    }
-    if let Ok(db) = ev.GetMasterVolumeLevel() {
-        10.0f32.powf(db / 20.0).clamp(0.0, 1.0)
-    } else {
-        (scalar * scalar).clamp(0.0, 1.0)
-    }
+    (scalar_to_gain(scalar), muted)
 }
 
 #[cfg(test)]

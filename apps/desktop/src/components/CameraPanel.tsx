@@ -1,9 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { memo, useEffect, useRef } from 'react';
 import { Camera, Flashlight, Lock, Unlock, Video } from 'lucide-react';
 import type {
   CameraConfigState,
   CameraLens,
-  PreviewFrame,
+  RawPreviewFrame,
   TelemetrySnapshot,
   VideoCodec,
   VideoPreset,
@@ -15,7 +15,7 @@ interface CameraPanelProps {
   telemetry: TelemetrySnapshot;
   camera: CameraConfigState;
   onCameraChange: (next: CameraConfigState) => void;
-  fetchPreviewFrame: () => Promise<PreviewFrame | null>;
+  fetchPreviewFrame: () => Promise<RawPreviewFrame | null>;
 }
 
 const PRESETS: { value: VideoPreset; label: string; sub: string }[] = [
@@ -35,16 +35,7 @@ const LENSES: { value: CameraLens; label: string }[] = [
   { value: 'front', label: 'FRONT' },
 ];
 
-function decodeRgbaBase64(rgbaBase64: string): Uint8ClampedArray {
-  const bin = atob(rgbaBase64);
-  const out = new Uint8ClampedArray(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
-}
-
-export function CameraPanel({
+export const CameraPanel = memo(function CameraPanel({
   telemetry,
   camera,
   onCameraChange,
@@ -66,12 +57,44 @@ export function CameraPanel({
 
     let cancelled = false;
     let timerId = 0;
+    let rafId = 0;
+    let running = false;
+
+    const clearScheduled = () => {
+      if (timerId) {
+        window.clearTimeout(timerId);
+        timerId = 0;
+      }
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const scheduleNext = () => {
+      if (cancelled || document.hidden) return;
+      timerId = window.setTimeout(() => {
+        timerId = 0;
+        if (cancelled || document.hidden) return;
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          void pump();
+        });
+      }, 66);
+    };
 
     const pump = async () => {
-      if (cancelled) return;
+      if (cancelled || document.hidden || running) return;
+      running = true;
       try {
         const frame = await fetchPreviewFrame();
-        if (frame && frame.frame_id !== lastFrameIdRef.current && canvasRef.current) {
+        if (
+          !cancelled &&
+          !document.hidden &&
+          frame &&
+          frame.frame_id !== lastFrameIdRef.current &&
+          canvasRef.current
+        ) {
           lastFrameIdRef.current = frame.frame_id;
           const canvas = canvasRef.current;
           if (canvas.width !== frame.width || canvas.height !== frame.height) {
@@ -79,28 +102,36 @@ export function CameraPanel({
             canvas.height = frame.height;
           }
           const ctx = canvas.getContext('2d');
-          if (ctx) {
-            const bytes = decodeRgbaBase64(frame.rgba_base64);
-            if (bytes.length === frame.width * frame.height * 4) {
-              const img = new ImageData(new Uint8ClampedArray(bytes), frame.width, frame.height);
-              ctx.putImageData(img, 0, 0);
-            }
+          if (ctx && frame.rgba.length === frame.width * frame.height * 4) {
+            const img = new ImageData(frame.rgba, frame.width, frame.height);
+            ctx.putImageData(img, 0, 0);
           }
         }
       } catch {
         // Ignore transient preview polling errors while stream restarts
+      } finally {
+        running = false;
       }
-      if (!cancelled) {
-        timerId = window.setTimeout(() => {
-          requestAnimationFrame(pump);
-        }, 33);
+      scheduleNext();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        clearScheduled();
+      } else if (!cancelled && !running && !timerId && !rafId) {
+        void pump();
       }
     };
 
-    pump();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    if (!document.hidden) {
+      void pump();
+    }
+
     return () => {
       cancelled = true;
-      window.clearTimeout(timerId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      clearScheduled();
     };
   }, [telemetry.camera_active, fetchPreviewFrame]);
 
@@ -345,4 +376,4 @@ export function CameraPanel({
       </section>
     </DraftingFrame>
   );
-}
+});
