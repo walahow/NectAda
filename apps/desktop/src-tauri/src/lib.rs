@@ -1,3 +1,4 @@
+mod single_instance;
 mod startup;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -481,6 +482,15 @@ async fn quit_app(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let start_in_background = std::env::args().any(|arg| arg == startup::BACKGROUND_ARG);
+    let Some(single_instance_guard) = single_instance::acquire_or_notify(!start_in_background)
+    else {
+        return;
+    };
+    let show_notifier = single_instance_guard.notifier();
+    let single_instance_holder = Arc::new(std::sync::Mutex::new(Some(single_instance_guard)));
+    let setup_single_instance = Arc::clone(&single_instance_holder);
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -507,6 +517,19 @@ pub fn run() {
         })
         .manage(UiActivityState::default())
         .setup(move |app| {
+            let focus_app = app.handle().clone();
+            let focus_listener = show_notifier.start_listener(move || {
+                let target = focus_app.clone();
+                let _ = focus_app.run_on_main_thread(move || {
+                    ensure_main_window(&target);
+                });
+            });
+            if let Ok(mut guard) = setup_single_instance.lock() {
+                if let Some(ref mut g) = *guard {
+                    g.attach_listener(focus_listener);
+                }
+            }
+
             let show_item = MenuItemBuilder::with_id("show", "Open NectAda").build(app)?;
             let hide_item = MenuItemBuilder::with_id("hide", "Hide to Tray").build(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Quit NectAda").build(app)?;
@@ -851,8 +874,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building NectAda desktop application");
 
-    let start_in_background = std::env::args().any(|arg| arg == startup::BACKGROUND_ARG);
-
     app.run(move |app_handle, event| match event {
         tauri::RunEvent::Ready => {
             if !start_in_background {
@@ -868,4 +889,5 @@ pub fn run() {
     });
 
     drop(rt);
+    drop(single_instance_holder);
 }

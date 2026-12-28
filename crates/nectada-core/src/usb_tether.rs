@@ -41,43 +41,60 @@ pub struct UsbTetherStatus {
     pub adapters: Vec<UsbTetherAdapter>,
 }
 
+/// Driver/PnP metadata read from Windows NIC class & Enum registry keys
+/// (zero subprocesses, zero Admin privileges) to identify Android USB Tethering
+/// adapters even when an OEM INF hides `Remote NDIS` from `InterfaceDescription`
+/// (e.g., MediaTek/Infinix `USB\VID_0E8D&PID_2004` with Developer Mode OFF).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NicDriverMetadata {
+    pub driver_desc: Option<String>,
+    pub device_instance_id: Option<String>,
+    pub component_id: Option<String>,
+    pub matching_device_id: Option<String>,
+    pub inf_section: Option<String>,
+    pub service: Option<String>,
+    pub compatible_ids: Vec<String>,
+}
+
+const EXCLUDED_ADAPTER_TOKENS: &[&str] = &[
+    "wi-fi",
+    "wifi",
+    "wireless",
+    "realtek",
+    "intel",
+    "asix",
+    "tp-link",
+    "tplink",
+    "virtual",
+    "hyper-v",
+    "wsl",
+    "vmware",
+    "tailscale",
+    "wireguard",
+    "zerotier",
+    "bluetooth",
+    "loopback",
+    "tap-windows",
+    "wintun",
+    "nordlynx",
+    "openvpn",
+    "vbox",
+];
+
+fn has_excluded_adapter_token(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    !lower.is_empty() && EXCLUDED_ADAPTER_TOKENS.iter().any(|bad| lower.contains(bad))
+}
+
 /// Strictly match Windows network adapter descriptions belonging to Android USB Tethering
 /// (`Remote NDIS`, `UsbNcm`, `USB NCM`, `CDC NCM`, or `RNDIS` + `USB`/`Android`/`Sharing`),
 /// while explicitly rejecting Ethernet, Wi-Fi, VPN, WSL, Hyper-V, Bluetooth, and USB-GbE adapters.
 pub fn is_android_usb_tether_description(desc: &str) -> bool {
     let trimmed = desc.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || has_excluded_adapter_token(trimmed) {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-
-    const EXCLUDED: &[&str] = &[
-        "wi-fi",
-        "wifi",
-        "wireless",
-        "realtek",
-        "intel",
-        "asix",
-        "tp-link",
-        "tplink",
-        "virtual",
-        "hyper-v",
-        "wsl",
-        "vmware",
-        "tailscale",
-        "wireguard",
-        "zerotier",
-        "bluetooth",
-        "loopback",
-        "tap-windows",
-        "wintun",
-        "nordlynx",
-        "openvpn",
-        "vbox",
-    ];
-    if EXCLUDED.iter().any(|bad| lower.contains(bad)) {
-        return false;
-    }
 
     if lower.contains("remote ndis")
         || lower.contains("usbncm")
@@ -89,6 +106,100 @@ pub fn is_android_usb_tether_description(desc: &str) -> bool {
 
     lower.contains("rndis")
         && (lower.contains("usb") || lower.contains("android") || lower.contains("sharing"))
+}
+
+/// Match an Android USB Tethering adapter using either its display description OR
+/// its underlying Windows USB driver metadata (service, INF section, USB class ID).
+/// Requires a `USB\` `DeviceInstanceID` for all metadata-based matches so PCIe/virtual/VPN
+/// adapters can never match.
+pub fn is_android_usb_tether_adapter(desc: &str, meta: Option<&NicDriverMetadata>) -> bool {
+    if is_android_usb_tether_description(desc) {
+        return true;
+    }
+    if has_excluded_adapter_token(desc) {
+        return false;
+    }
+    let Some(meta) = meta else {
+        return false;
+    };
+
+    if let Some(driver_desc) = meta.driver_desc.as_deref() {
+        if has_excluded_adapter_token(driver_desc) {
+            return false;
+        }
+        if is_android_usb_tether_description(driver_desc) {
+            // Only accept driver_desc fallback when backed by a USB device (or unknown instance id).
+            if meta
+                .device_instance_id
+                .as_deref()
+                .map_or(true, |id| id.trim().to_ascii_lowercase().starts_with(r"usb\"))
+            {
+                return true;
+            }
+        }
+    }
+
+    // All driver/registry matches strictly require a physical USB device instance ID.
+    let Some(instance_id) = meta.device_instance_id.as_deref() else {
+        return false;
+    };
+    if !instance_id.trim().to_ascii_lowercase().starts_with(r"usb\") {
+        return false;
+    }
+
+    if let Some(service) = meta.service.as_deref() {
+        let s = service.trim().to_ascii_lowercase();
+        const TETHER_SERVICES: &[&str] = &[
+            "usbrndis6",
+            "usb_rndis",
+            "usbrndis",
+            "rndismp",
+            "rndismp6",
+            "rndis",
+            "usbncm",
+            "cdcncm",
+            "cdc_ncm",
+        ];
+        if TETHER_SERVICES.iter().any(|&svc| s == svc) {
+            return true;
+        }
+    }
+
+    if let Some(inf_section) = meta.inf_section.as_deref() {
+        let sec = inf_section.trim().to_ascii_lowercase();
+        if sec.contains("rndis")
+            || sec.contains("usbncm")
+            || sec.contains("cdcncm")
+            || sec.contains("cdc_ncm")
+        {
+            return true;
+        }
+    }
+
+    let is_tether_usb_class = |id: &str| {
+        let lower = id.trim().to_ascii_lowercase();
+        lower.contains("class_e0&subclass_01&prot_03") // USB RNDIS
+            || lower.contains("class_02&subclass_0d&prot_00") // USB CDC NCM
+            || lower.contains("class_ef&subclass_04&prot_01") // USB Misc RNDIS
+    };
+
+    if meta
+        .component_id
+        .as_deref()
+        .is_some_and(is_tether_usb_class)
+        || meta
+            .matching_device_id
+            .as_deref()
+            .is_some_and(is_tether_usb_class)
+        || meta
+            .compatible_ids
+            .iter()
+            .any(|id| is_tether_usb_class(id))
+    {
+        return true;
+    }
+
+    false
 }
 
 /// Returns `true` if IPv4 addresses `a` and `b` share the same network prefix of length `prefix_len`.
@@ -457,12 +568,20 @@ fn detect_usb_tether_adapters_windows() -> Vec<UsbTetherAdapter> {
             }
 
             let description = ad.Description.to_string().unwrap_or_default();
-            if !is_android_usb_tether_description(&description) {
+            let adapter_guid = ad.AdapterName.to_string().unwrap_or_default();
+            let matched = if is_android_usb_tether_description(&description) {
+                true
+            } else if has_excluded_adapter_token(&description) || adapter_guid.is_empty() {
+                false
+            } else {
+                let meta = read_nic_driver_metadata(&adapter_guid);
+                is_android_usb_tether_adapter(&description, meta.as_ref())
+            };
+            if !matched {
                 continue;
             }
 
             let friendly_name = ad.FriendlyName.to_string().unwrap_or_default();
-            let adapter_guid = ad.AdapterName.to_string().unwrap_or_default();
             let if_index = ad.Anonymous1.Anonymous.IfIndex;
             let metric = ad.Ipv4Metric;
 
@@ -594,16 +713,16 @@ fn detect_usb_tether_adapters_windows() -> Vec<UsbTetherAdapter> {
 }
 
 #[cfg(windows)]
-fn read_registry_dhcp_server(adapter_guid: &str) -> Option<Ipv4Addr> {
+fn read_reg_sz_value(subkey: &str, value_name: &str) -> Option<String> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
-    let subkey = format!(
-        r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{adapter_guid}"
-    );
     let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
-    let val_w: Vec<u16> = "DhcpServer\0".encode_utf16().collect();
+    let val_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let mut byte_len = 0u32;
     let first = unsafe {
@@ -617,7 +736,7 @@ fn read_registry_dhcp_server(adapter_guid: &str) -> Option<Ipv4Addr> {
             Some(&mut byte_len),
         )
     };
-    if first != ERROR_SUCCESS || byte_len < 2 || byte_len > 256 {
+    if first != ERROR_SUCCESS || byte_len < 2 || byte_len > 2048 {
         return None;
     }
     let mut wide_buf = vec![0u16; (byte_len as usize).div_ceil(2)];
@@ -636,8 +755,154 @@ fn read_registry_dhcp_server(adapter_guid: &str) -> Option<Ipv4Addr> {
         return None;
     }
     let nul = wide_buf.iter().position(|&c| c == 0).unwrap_or(wide_buf.len());
-    let s = String::from_utf16_lossy(&wide_buf[..nul]);
-    s.trim()
+    let s = String::from_utf16_lossy(&wide_buf[..nul]).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(windows)]
+fn read_reg_multi_sz_value(subkey: &str, value_name: &str) -> Vec<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ};
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut byte_len = 0u32;
+    let first = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(val_w.as_ptr()),
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if first != ERROR_SUCCESS || byte_len < 4 || byte_len > 8192 {
+        return Vec::new();
+    }
+    let mut wide_buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let second = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(val_w.as_ptr()),
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            Some(wide_buf.as_mut_ptr() as *mut _),
+            Some(&mut byte_len),
+        )
+    };
+    if second != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let count = (byte_len as usize) / 2;
+    wide_buf[..count.min(wide_buf.len())]
+        .split(|&c| c == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf16_lossy(part).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[cfg(windows)]
+fn read_nic_driver_metadata(adapter_guid: &str) -> Option<NicDriverMetadata> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+
+    const NIC_CLASS_KEY: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+
+    let class_key_w: Vec<u16> = NIC_CLASS_KEY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(class_key_w.as_ptr()), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+    {
+        return None;
+    }
+
+    let mut matched_subkey = None;
+    let mut idx = 0u32;
+    let mut name_buf = [0u16; 128];
+    loop {
+        let mut name_len = name_buf.len() as u32;
+        let err = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                idx,
+                PWSTR(name_buf.as_mut_ptr()),
+                &mut name_len,
+                None,
+                PWSTR::null(),
+                None,
+                Some(&mut FILETIME::default()),
+            )
+        };
+        if err != ERROR_SUCCESS {
+            break;
+        }
+        idx += 1;
+        let sub_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+        // NIC class entries are numeric keys like "0000", "0011", etc.
+        if !sub_name.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let full_sub = format!(r"{NIC_CLASS_KEY}\{sub_name}");
+        if let Some(cfg_id) = read_reg_sz_value(&full_sub, "NetCfgInstanceId") {
+            if cfg_id.eq_ignore_ascii_case(adapter_guid) {
+                matched_subkey = Some(full_sub);
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+
+    let nic_sub = matched_subkey?;
+    let device_instance_id = read_reg_sz_value(&nic_sub, "DeviceInstanceID");
+    let (service, compatible_ids) = if let Some(ref inst_id) = device_instance_id {
+        let enum_sub = format!(r"SYSTEM\CurrentControlSet\Enum\{inst_id}");
+        (
+            read_reg_sz_value(&enum_sub, "Service"),
+            read_reg_multi_sz_value(&enum_sub, "CompatibleIDs"),
+        )
+    } else {
+        (None, Vec::new())
+    };
+
+    Some(NicDriverMetadata {
+        driver_desc: read_reg_sz_value(&nic_sub, "DriverDesc"),
+        device_instance_id,
+        component_id: read_reg_sz_value(&nic_sub, "ComponentId"),
+        matching_device_id: read_reg_sz_value(&nic_sub, "MatchingDeviceId"),
+        inf_section: read_reg_sz_value(&nic_sub, "InfSection"),
+        service,
+        compatible_ids,
+    })
+}
+
+#[cfg(windows)]
+fn read_registry_dhcp_server(adapter_guid: &str) -> Option<Ipv4Addr> {
+    let subkey = format!(
+        r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{adapter_guid}"
+    );
+    read_reg_sz_value(&subkey, "DhcpServer")?
         .parse::<Ipv4Addr>()
         .ok()
         .filter(|ip| !ip.is_unspecified() && !ip.is_broadcast())
@@ -743,11 +1008,77 @@ mod tests {
     }
 
     #[test]
+    fn matches_android_usb_tether_by_driver_metadata_when_dev_mode_off() {
+        // Real Infinix HOT 60 Pro+ (Dev Mode OFF) registry values observed on Windows 11:
+        // InterfaceDescription = "Infinix HOT 60 Pro+", DriverDesc = "",
+        // DeviceInstanceID = "USB\VID_0E8D&PID_2004\153867056F000869",
+        // InfSection = "RNDIS.NT.5.1", Service = "USB_RNDIS"
+        let infinix_meta = NicDriverMetadata {
+            driver_desc: None,
+            device_instance_id: Some(r"USB\VID_0E8D&PID_2004\153867056F000869".to_string()),
+            component_id: Some(r"USB\VID_0E8D&PID_2004".to_string()),
+            matching_device_id: Some(r"USB\VID_0E8D&PID_2004".to_string()),
+            inf_section: Some("RNDIS.NT.5.1".to_string()),
+            service: Some("USB_RNDIS".to_string()),
+            compatible_ids: vec![r"USB\COMPOSITE".to_string()],
+        };
+        assert!(!is_android_usb_tether_description("Infinix HOT 60 Pro+"));
+        assert!(is_android_usb_tether_adapter(
+            "Infinix HOT 60 Pro+",
+            Some(&infinix_meta)
+        ));
+
+        // UsbNcm / CDC NCM generic phone matching by USB class ID
+        let ncm_meta = NicDriverMetadata {
+            device_instance_id: Some(r"USB\VID_18D1&PID_4EEC\ABC123".to_string()),
+            compatible_ids: vec![r"USB\Class_02&SubClass_0d&Prot_00".to_string()],
+            ..Default::default()
+        };
+        assert!(is_android_usb_tether_adapter("Pixel 9 Pro", Some(&ncm_meta)));
+
+        // Windows inbox RNDIS service
+        let inbox_rndis = NicDriverMetadata {
+            device_instance_id: Some(r"USB\VID_0E8D&PID_2005&MI_00\7&2B15E2D&0&0000".to_string()),
+            service: Some("usbrndis6".to_string()),
+            ..Default::default()
+        };
+        assert!(is_android_usb_tether_adapter(
+            "Generic Phone",
+            Some(&inbox_rndis)
+        ));
+
+        // Must reject non-USB devices even if metadata looks RNDIS-like
+        let non_usb = NicDriverMetadata {
+            device_instance_id: Some(r"PCI\VEN_10EC&DEV_8168\0100".to_string()),
+            service: Some("USB_RNDIS".to_string()),
+            inf_section: Some("RNDIS.NT.5.1".to_string()),
+            ..Default::default()
+        };
+        assert!(!is_android_usb_tether_adapter("Some Adapter", Some(&non_usb)));
+
+        // Must reject excluded USB-Ethernet dongles even with metadata
+        let realtek_usb = NicDriverMetadata {
+            device_instance_id: Some(r"USB\VID_0BDA&PID_8153\0001".to_string()),
+            service: Some("rtu53cx22x64".to_string()),
+            inf_section: Some("RTL8153.ndi.NT".to_string()),
+            ..Default::default()
+        };
+        assert!(!is_android_usb_tether_adapter(
+            "Realtek USB GbE Family Controller",
+            Some(&realtek_usb)
+        ));
+        assert!(!is_android_usb_tether_adapter(
+            "USB Ethernet Dongle",
+            Some(&realtek_usb)
+        ));
+    }
+
+    #[test]
     fn live_detect_usb_tether_adapters_smoke_test() {
         let status = get_usb_tether_status();
         // Must never panic and must never misclassify real PCIe Ethernet / Wi-Fi adapters
         for ad in &status.adapters {
-            assert!(is_android_usb_tether_description(&ad.description));
+            assert!(!has_excluded_adapter_token(&ad.description));
             assert!(ad.pc_ip.parse::<Ipv4Addr>().is_ok());
             assert!(
                 !ad.description.to_ascii_lowercase().contains("realtek"),
