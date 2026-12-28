@@ -70,6 +70,7 @@ $StageDir = Join-Path $RepoRoot "target\installer-stage"
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$OutDir = (Resolve-Path $OutDir).Path
 
 Copy-Item $DesktopExe (Join-Path $StageDir "NectAda.exe") -Force
 Copy-Item $VcamDll    (Join-Path $StageDir "nectada_vcam.dll") -Force

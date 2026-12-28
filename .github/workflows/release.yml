@@ -199,6 +199,33 @@ jobs:
           Compress-Archive -Path "$distDir\*" -DestinationPath $zipName -Force
           Get-Item $zipName
 
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsis = @(
+            (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\NSIS\makensis.exe",
+            "C:\Program Files\NSIS\makensis.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $nsis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco install nsis failed with exit code $LASTEXITCODE"
+            }
+            $nsis = @(
+              (Get-Command makensis -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+              "C:\Program Files (x86)\NSIS\makensis.exe",
+              "C:\Program Files\NSIS\makensis.exe"
+            ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          }
+          if (-not $nsis) {
+            throw "NSIS (makensis.exe) still not found after Chocolatey install."
+          }
+          $nsisDir = Split-Path -Parent $nsis
+          $nsisDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          Write-Host "Using NSIS: $nsis ($(& $nsis /VERSION))"
+
       - name: Build All-in-One Windows NSIS installer
         shell: pwsh
         env:
