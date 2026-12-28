@@ -15,8 +15,8 @@ val keystoreProps = Properties().apply {
 }
 
 fun signingProp(propKey: String, envKey: String): String? =
-    keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
-        ?: System.getenv(envKey)?.takeIf { it.isNotBlank() }
+    keystoreProps.getProperty(propKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
 
 android {
     namespace = "com.nectada"
