@@ -2,7 +2,7 @@ export type LatencyMode = 'ultra_game' | 'balanced' | 'stable';
 export type VideoPreset = 'high' | 'balanced' | 'lite';
 export type VideoCodec = 'h264' | 'hevc';
 export type CameraLens = 'back_main' | 'back_ultrawide' | 'front';
-export type LinkKind = 'usb' | 'wifi';
+export type LinkKind = 'usb_tether';
 
 export interface AudioDeviceInfo {
   id: string;
@@ -18,6 +18,25 @@ export interface DiscoveredDevice {
   port: number;
   link_kind: LinkKind;
   serial: string | null;
+  local_bind_ip?: string | null;
+  local_only?: boolean | null;
+}
+
+export interface UsbTetherAdapter {
+  interface_index: number;
+  friendly_name: string;
+  description: string;
+  pc_ip: string;
+  prefix_len: number;
+  phone_ip: string | null;
+  has_default_gateway: boolean;
+  interface_metric: number;
+}
+
+export interface UsbTetherStatus {
+  guard_installed: boolean;
+  guard_paused: boolean;
+  adapters: UsbTetherAdapter[];
 }
 
 export interface TrustedDeviceInfo {
@@ -54,6 +73,35 @@ export interface TelemetrySnapshot {
   sample_rate: number;
   bit_depth: number;
   mic_test_state: 'idle' | 'recording' | 'playing';
+  usb_tether_local_only?: boolean | null;
+  app_version: string;
+  peer_app_version: string | null;
+  version_mismatch: boolean;
+}
+
+export type DockMacroAccent = 'neutral' | 'live' | 'amber' | 'gold';
+
+export type CustomMacroAction =
+  | { kind: 'hotkey'; modifiers: string[]; key: string }
+  | { kind: 'preset'; preset: string }
+  | { kind: 'nectada_toggle'; target: string }
+  | { kind: 'app_launch'; path: string };
+
+export interface CustomDockMacro {
+  id: string;
+  label: string;
+  sublabel: string;
+  accent: DockMacroAccent;
+  action: CustomMacroAction;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string;
+  release_notes_preview: string | null;
+  error: string | null;
 }
 
 export interface AudioLevelSnapshot {
@@ -139,4 +187,5 @@ export interface AppSettings {
   mic: AppMicSettings;
   camera: AppCameraSettings;
   run_in_background: boolean;
+  auto_connect_usb_tether: boolean;
 }

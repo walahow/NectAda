@@ -1,10 +1,9 @@
 //! Authenticated & end-to-end encrypted transport abstraction for NectAda Protocol v2:
 //! - Control plane (`TCP :49200`): Ephemeral P-256 ECDH + PIN/PSK mutual auth -> AES-256-GCM
-//! - Media plane (`AdbUsbTransport` over `TCP_NODELAY :49201` and `LanUdpTransport` over DSCP EF UDP):
+//! - Media plane (`UsbTetherTransport` over dual-pipe `TCP_NODELAY :49201/:49203`):
 //!   every packet is authenticated & encrypted with AES-256-GCM + 64-packet anti-replay window.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
-use std::path::PathBuf;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -17,59 +16,23 @@ use nectada_proto::crypto::{
 };
 use nectada_proto::{
     encode_control_frame, flags, AuthMode, ControlMessage, MediaHeader, StreamId, VideoFragHeader,
-    CONTROL_PORT, MAX_USB_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN, MEDIA_SPEAKER_PORT,
-    MEDIA_UPSTREAM_PORT, MEDIA_VIDEO_USB_PORT, PROTOCOL_VERSION, VIDEO_FRAG_HEADER_LEN,
+    MAX_USB_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN, MEDIA_SPEAKER_PORT, MEDIA_UPSTREAM_PORT,
+    MEDIA_VIDEO_USB_PORT, PROTOCOL_VERSION, VIDEO_FRAG_HEADER_LEN,
 };
 use parking_lot::Mutex;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{tcp::OwnedReadHalf, tcp::OwnedWriteHalf, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::net::{tcp::OwnedReadHalf, tcp::OwnedWriteHalf, TcpStream};
+use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
-use crate::discovery::{is_allowed_lan_ip, validate_adb_serial};
+use crate::discovery::is_allowed_lan_ip;
 use crate::trust::TrustStore;
-
-/// DSCP Expedited Forwarding (EF = 46 << 2 = 0xB8) for WMM Voice priority over Wi-Fi.
-pub const DSCP_EF_TOS: u32 = 0xB8;
 
 /// Monotonic microsecond timestamp relative to process epoch (immune to NTP jumps).
 pub fn now_micros() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
-}
-
-/// Resolve and cache the `adb.exe` executable path once per process.
-fn cached_adb_command() -> tokio::process::Command {
-    static ADB_EXE: OnceLock<PathBuf> = OnceLock::new();
-    let exe = ADB_EXE.get_or_init(|| {
-        let candidates = [
-            std::env::var_os("ANDROID_HOME")
-                .map(|p| PathBuf::from(p).join("platform-tools").join("adb.exe")),
-            std::env::var_os("ANDROID_SDK_ROOT")
-                .map(|p| PathBuf::from(p).join("platform-tools").join("adb.exe")),
-            std::env::var_os("LOCALAPPDATA").map(|p| {
-                PathBuf::from(p)
-                    .join("Android")
-                    .join("Sdk")
-                    .join("platform-tools")
-                    .join("adb.exe")
-            }),
-        ];
-        for candidate in candidates.into_iter().flatten() {
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        PathBuf::from("adb")
-    });
-    let mut cmd = tokio::process::Command::new(exe);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
 }
 
 /// Incoming demultiplexed & authenticated media packet delivered by the transport receive loop.
@@ -255,91 +218,18 @@ pub async fn read_encrypted_control_frame(
     serde_json::from_slice(&pt).context("invalid decrypted ControlMessage JSON")
 }
 
-/// Run `adb [-s serial] forward tcp:<port> tcp:<port>` for control, media, and optional USB video ports.
-pub async fn run_adb_forward(serial: Option<&str>) -> Result<()> {
-    if let Some(s) = serial.filter(|s| !s.is_empty()) {
-        validate_adb_serial(s)?;
-    }
-    for port in [CONTROL_PORT, MEDIA_SPEAKER_PORT] {
-        let mut cmd = cached_adb_command();
-        if let Some(s) = serial.filter(|s| !s.is_empty()) {
-            cmd.args(["-s", s]);
-        }
-        let spec = format!("tcp:{port}");
-        cmd.args(["forward", &spec, &spec]);
-        let output = cmd
-            .output()
-            .await
-            .context("failed to invoke `adb forward` (is platform-tools in PATH?)")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("adb forward {spec} failed: {}", stderr.trim());
-        }
-    }
-    // Dedicated USB video pipe (:49203) is opportunistic so older Android builds still connect cleanly.
-    let mut video_cmd = cached_adb_command();
-    if let Some(s) = serial.filter(|s| !s.is_empty()) {
-        video_cmd.args(["-s", s]);
-    }
-    let video_spec = format!("tcp:{MEDIA_VIDEO_USB_PORT}");
-    video_cmd.args(["forward", &video_spec, &video_spec]);
-    match video_cmd.output().await {
-        Ok(output) if !output.status.success() => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!(
-                "optional adb forward {video_spec} failed (falling back to :{MEDIA_SPEAKER_PORT}): {}",
-                stderr.trim()
-            );
-        }
-        Err(err) => {
-            warn!("optional adb forward {video_spec} error (falling back to :{MEDIA_SPEAKER_PORT}): {err}");
-        }
-        Ok(_) => {}
-    }
-    Ok(())
-}
-
-/// Remove `adb forward` tunnels for NectAda ports on disconnect/exit (H-04).
-pub async fn remove_adb_forward(serial: Option<&str>) {
-    if let Some(s) = serial.filter(|s| !s.is_empty()) {
-        if validate_adb_serial(s).is_err() {
-            return;
-        }
-    }
-    for port in [CONTROL_PORT, MEDIA_SPEAKER_PORT, MEDIA_VIDEO_USB_PORT] {
-        let mut cmd = cached_adb_command();
-        if let Some(s) = serial.filter(|s| !s.is_empty()) {
-            cmd.args(["-s", s]);
-        }
-        let spec = format!("tcp:{port}");
-        cmd.args(["forward", "--remove", &spec]);
-        let _ = cmd.output().await;
-    }
-}
-
-/// Bind a UDP socket with DSCP EF (`IP_TOS = 0xB8`) and low-latency nonblocking mode.
-fn bind_dscp_udp(port: u16) -> Result<UdpSocket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-        .context("socket2 UDP create failed")?;
-    if let Err(err) = socket.set_tos(DSCP_EF_TOS) {
-        warn!("could not set IP_TOS=0xB8 (DSCP EF) on UDP socket: {err}");
-    }
-    let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
-    let _ = socket.set_send_buffer_size(512 * 1024);
-    socket.set_nonblocking(true)?;
-    socket
-        .bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())
-        .with_context(|| format!("UDP bind :{port} failed"))?;
-    let std_sock: StdUdpSocket = socket.into();
-    UdpSocket::from_std(std_sock).context("tokio UdpSocket::from_std failed")
-}
-
-/// Shared handle wrapping active control + media channels for either USB or Wi-Fi.
+/// Shared handle wrapping active control + media channels for Local-Only USB Tethering.
 pub struct ActiveTransport {
     pub is_usb: bool,
     pub control_tx: mpsc::Sender<ControlMessage>,
     pub media_tx: mpsc::Sender<Vec<u8>>,
     pub ping_sent_at: Arc<Mutex<Option<(u32, Instant)>>>,
+}
+
+impl ActiveTransport {
+    pub fn is_closed(&self) -> bool {
+        self.control_tx.is_closed() || self.media_tx.is_closed()
+    }
 }
 
 impl Transport for ActiveTransport {
@@ -369,12 +259,27 @@ pub struct ConnectedSession {
     pub device_id: String,
     pub device_name: String,
     pub android_api: u32,
+    pub peer_app_version: Option<String>,
     pub tx_bytes: Arc<AtomicU64>,
     pub rx_bytes: Arc<AtomicU64>,
     pub rtt_ms_bits: Arc<AtomicU32>,
     pub jitter_ms_bits: Arc<AtomicU32>,
     pub dropped_video_frags: Arc<AtomicU64>,
+    pub last_rx_ms: Arc<AtomicU64>,
+    pub disconnect_rx: watch::Receiver<Option<String>>,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+fn signal_disconnect(tx: &watch::Sender<Option<String>>, reason: impl Into<String>) {
+    let reason = reason.into();
+    let _ = tx.send_if_modified(|cur| {
+        if cur.is_none() {
+            *cur = Some(reason);
+            true
+        } else {
+            false
+        }
+    });
 }
 
 /// Directly demux an in-place decrypted upstream media frame to the Mic, Video, or Pong
@@ -427,6 +332,7 @@ struct HandshakeOutcome {
     device_id: String,
     device_name: String,
     android_api: u32,
+    peer_app_version: Option<String>,
     ctrl_tx_cipher: ControlCipher,
     ctrl_rx_cipher: ControlCipher,
     session_keys: SessionKeys,
@@ -459,6 +365,7 @@ async fn authenticated_control_handshake(
         client_eph_pub: b64_encode(&client_eph_pub),
         client_nonce: b64_encode(&client_nonce),
         has_psk,
+        app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     write_control_frame(writer, &init).await?;
 
@@ -564,13 +471,14 @@ async fn authenticated_control_handshake(
         .await
         .context("timed out waiting for AuthOk from Android")??;
 
-    let (server_proof_b64, device_name, android_api) = match auth_resp {
+    let (server_proof_b64, device_name, android_api, peer_app_version) = match auth_resp {
         ControlMessage::AuthOk {
             server_proof,
             device_name,
             android_api,
+            app_version,
             ..
-        } => (server_proof, device_name, android_api),
+        } => (server_proof, device_name, android_api, app_version),
         ControlMessage::AuthError { reason } => {
             bail!("Authentication failed: {reason}");
         }
@@ -621,6 +529,7 @@ async fn authenticated_control_handshake(
         device_id,
         device_name,
         android_api,
+        peer_app_version,
         ctrl_tx_cipher,
         ctrl_rx_cipher,
         session_keys,
@@ -634,12 +543,16 @@ fn spawn_encrypted_control_tasks(
     mut rx_cipher: ControlCipher,
     mut ctrl_out_rx: mpsc::Receiver<ControlMessage>,
     ctrl_in_tx: mpsc::Sender<ControlMessage>,
+    last_rx_ms: Arc<AtomicU64>,
+    disconnect_tx: watch::Sender<Option<String>>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
+    let disc_w = disconnect_tx.clone();
     let t_write = tokio::spawn(async move {
         while let Some(msg) = ctrl_out_rx.recv().await {
             if let Err(err) = write_encrypted_control_frame(&mut writer, &mut tx_cipher, &msg).await
             {
                 warn!("encrypted control TCP write task exited: {err:#}");
+                signal_disconnect(&disc_w, format!("control TCP write failed: {err:#}"));
                 break;
             }
         }
@@ -649,12 +562,14 @@ fn spawn_encrypted_control_tasks(
         loop {
             match read_encrypted_control_frame(&mut reader, &mut rx_cipher).await {
                 Ok(msg) => {
+                    last_rx_ms.store(crate::monotonic_ms(), Ordering::Relaxed);
                     if ctrl_in_tx.send(msg).await.is_err() {
                         break;
                     }
                 }
                 Err(err) => {
                     info!("encrypted control TCP read task exited: {err:#}");
+                    signal_disconnect(&disconnect_tx, format!("control TCP closed: {err:#}"));
                     break;
                 }
             }
@@ -714,395 +629,360 @@ pub async fn read_tcp_video_frame<R: AsyncReadExt + Unpin>(
     Ok(len)
 }
 
-/// Wired USB transport over `adb forward` using authenticated & encrypted `TCP_NODELAY`.
-pub struct AdbUsbTransport;
-
-impl AdbUsbTransport {
-    pub async fn connect(
-        serial: Option<String>,
-        trust_store: &Mutex<TrustStore>,
-        pairing_pin: Option<String>,
-    ) -> Result<ConnectedSession> {
-        run_adb_forward(serial.as_deref()).await?;
-
-        let ctrl_stream = TcpStream::connect(("127.0.0.1", CONTROL_PORT))
-            .await
-            .context("USB control TCP :49200 connect failed")?;
-        ctrl_stream.set_nodelay(true)?;
-        let (mut ctrl_r, mut ctrl_w) = ctrl_stream.into_split();
-        let hs = authenticated_control_handshake(
-            &mut ctrl_r,
-            &mut ctrl_w,
-            trust_store,
-            pairing_pin.as_deref(),
-            MEDIA_UPSTREAM_PORT,
-        )
-        .await?;
-
-        let media_stream = TcpStream::connect(("127.0.0.1", MEDIA_SPEAKER_PORT))
-            .await
-            .context("USB media TCP :49201 connect failed")?;
-        media_stream.set_nodelay(true)?;
-        let (media_r_raw, mut media_w) = media_stream.into_split();
-        let mut media_r = BufReader::with_capacity(64 * 1024, media_r_raw);
-
-        let tx_cipher = Arc::new(MediaCipher::new_client(&hs.session_keys));
-        let mut rx_cipher = MediaCipher::new_client(&hs.session_keys);
-
-        // Immediately send an AEAD-sealed Ping(seq=0) in a single coalesced write so Android
-        // cryptographically verifies this USB media TCP connection belongs to the active session!
-        let mut tx_buf = Vec::with_capacity(2048);
-        tx_buf.extend_from_slice(&[0u8; 2]);
-        tx_buf.extend_from_slice(&build_ping_packet(0));
-        let auth_len = tx_cipher
-            .seal_in_place_at(&mut tx_buf, 2)
-            .context("failed to seal initial USB auth ping")?;
-        let auth_prefix = (auth_len as u16).to_le_bytes();
-        tx_buf[0] = auth_prefix[0];
-        tx_buf[1] = auth_prefix[1];
-        media_w.write_all(&tx_buf).await?;
-
-        let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel(64);
-        let (ctrl_in_tx, ctrl_in_rx) = mpsc::channel(64);
-        let (media_out_tx, mut media_out_rx) = mpsc::channel::<Vec<u8>>(128);
-        let (mic_tx, mic_rx) = mpsc::channel::<(bool, bool, Vec<u8>)>(64);
-        let (vid_tx, vid_rx) = mpsc::channel::<(MediaHeader, VideoFragHeader, Vec<u8>)>(128);
-        let tx_bytes = Arc::new(AtomicU64::new(0));
-        let rx_bytes = Arc::new(AtomicU64::new(0));
-        let rtt_ms_bits = Arc::new(AtomicU32::new(0));
-        let jitter_ms_bits = Arc::new(AtomicU32::new(0));
-        let dropped_video_frags = Arc::new(AtomicU64::new(0));
-        let ping_sent_at = Arc::new(Mutex::new(None));
-
-        let mut tasks = spawn_encrypted_control_tasks(
-            ctrl_r,
-            ctrl_w,
-            hs.ctrl_tx_cipher,
-            hs.ctrl_rx_cipher,
-            ctrl_out_rx,
-            ctrl_in_tx,
-        );
-
-        // Dual-Pipe USB Whole-Frame Video Transport (:49203, 4-byte LE length-prefixed):
-        // Dedicated TCP socket isolates 1080p keyframes from 4 ms Speaker/Mic/PONG audio on :49201.
-        match tokio::time::timeout(
-            Duration::from_millis(500),
-            TcpStream::connect(("127.0.0.1", MEDIA_VIDEO_USB_PORT)),
-        )
+/// Connect a `TCP_NODELAY` stream, optionally binding the local source address to `local_bind_ip`
+/// via `socket2` so packets are strictly pinned to the USB Tethering NIC at the OS socket layer.
+pub(crate) async fn connect_tcp_bound(
+    target: SocketAddr,
+    local_bind_ip: Option<Ipv4Addr>,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    if let Some(pc_ip) = local_bind_ip {
+        let target_v4 = match target {
+            SocketAddr::V4(v4) => v4,
+            SocketAddr::V6(_) => bail!("USB Tether local IPv4 bind requires an IPv4 target"),
+        };
+        let std_stream = tokio::task::spawn_blocking(move || -> Result<std::net::TcpStream> {
+            let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+                .context("socket2 TCP create failed")?;
+            let _ = sock.set_nodelay(true);
+            sock.bind(&SocketAddrV4::new(pc_ip, 0).into()).with_context(|| {
+                format!("failed to bind outbound TCP socket to USB Tether IP {pc_ip}")
+            })?;
+            sock.connect_timeout(&target_v4.into(), timeout)
+                .with_context(|| {
+                    format!("TCP connect from {pc_ip} to {target_v4} failed")
+                })?;
+            sock.set_nonblocking(true)
+                .context("failed to set nonblocking on TCP socket")?;
+            Ok(sock.into())
+        })
         .await
-        {
-            Ok(Ok(video_stream)) => {
-                let _ = video_stream.set_nodelay(true);
-                let (video_r_raw, mut video_w) = video_stream.into_split();
-                let mut video_auth_buf = Vec::with_capacity(64);
-                video_auth_buf.extend_from_slice(&[0u8; 4]);
-                video_auth_buf.extend_from_slice(&build_ping_packet(1));
-                let video_auth_ok = match tx_cipher.seal_in_place_at(&mut video_auth_buf, 4) {
-                    Ok(auth_len) => {
-                        let prefix = (auth_len as u32).to_le_bytes();
-                        video_auth_buf[0..4].copy_from_slice(&prefix);
-                        match video_w.write_all(&video_auth_buf).await {
-                            Ok(()) => true,
-                            Err(err) => {
-                                warn!("USB video pipe :{MEDIA_VIDEO_USB_PORT} auth write failed: {err:#}");
-                                false
-                            }
+        .context("bounded TCP connect task panicked")??;
+        let stream = TcpStream::from_std(std_stream).context("tokio TcpStream::from_std failed")?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
+    }
+
+    let stream = tokio::time::timeout(timeout, TcpStream::connect(target))
+        .await
+        .with_context(|| format!("TCP connect to {target} timed out"))?
+        .with_context(|| format!("TCP connect to {target} failed"))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// Shared Dual-Pipe Encrypted TCP transport used by both `UsbTetherTransport` (direct point-to-point
+/// USB NIC) and `AdbUsbTransport` (`127.0.0.1` via `adb forward`):
+/// - `:49200` (or `control_port`): Protocol v2 ECDH + PIN/PSK mutual auth -> AES-256-GCM Control
+/// - `:49201`: 2-byte LE framed AES-256-GCM Speaker/Mic/Ping-Pong audio pipe
+/// - `:49203`: Optional dedicated 4-byte LE framed AES-256-GCM whole-frame video pipe
+async fn connect_dual_pipe_tcp(
+    target_ip: IpAddr,
+    control_port: u16,
+    local_bind_ip: Option<Ipv4Addr>,
+    trust_store: &Mutex<TrustStore>,
+    pairing_pin: Option<String>,
+) -> Result<ConnectedSession> {
+    let ctrl_addr = SocketAddr::new(target_ip, control_port);
+    let ctrl_stream = connect_tcp_bound(ctrl_addr, local_bind_ip, Duration::from_secs(4))
+        .await
+        .with_context(|| format!("USB control TCP {ctrl_addr} connect failed"))?;
+    let (mut ctrl_r, mut ctrl_w) = ctrl_stream.into_split();
+    let hs = authenticated_control_handshake(
+        &mut ctrl_r,
+        &mut ctrl_w,
+        trust_store,
+        pairing_pin.as_deref(),
+        MEDIA_UPSTREAM_PORT,
+    )
+    .await?;
+
+    let media_addr = SocketAddr::new(target_ip, MEDIA_SPEAKER_PORT);
+    let media_stream = connect_tcp_bound(media_addr, local_bind_ip, Duration::from_secs(4))
+        .await
+        .with_context(|| format!("USB media TCP {media_addr} connect failed"))?;
+    let (media_r_raw, mut media_w) = media_stream.into_split();
+    let mut media_r = BufReader::with_capacity(64 * 1024, media_r_raw);
+
+    let tx_cipher = Arc::new(MediaCipher::new_client(&hs.session_keys));
+    let mut rx_cipher = MediaCipher::new_client(&hs.session_keys);
+
+    // Immediately send an AEAD-sealed Ping(seq=0) in a single coalesced write so Android
+    // cryptographically verifies this USB media TCP connection belongs to the active session,
+    // and WAIT for Android's encrypted Pong(seq=0) before marking the session connected!
+    // This prevents half-open/rejected :49201 media pipes from ever showing as CONNECTED.
+    let initial_ping_sent = Instant::now();
+    let mut tx_buf = Vec::with_capacity(2048);
+    tx_buf.extend_from_slice(&[0u8; 2]);
+    tx_buf.extend_from_slice(&build_ping_packet(0));
+    let auth_len = tx_cipher
+        .seal_in_place_at(&mut tx_buf, 2)
+        .context("failed to seal initial USB auth ping")?;
+    let auth_prefix = (auth_len as u16).to_le_bytes();
+    tx_buf[0] = auth_prefix[0];
+    tx_buf[1] = auth_prefix[1];
+    media_w.write_all(&tx_buf).await?;
+
+    let mut init_pkt_buf = vec![0u8; 4096];
+    let initial_rtt_ms = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let len = read_tcp_media_frame(&mut media_r, &mut init_pkt_buf)
+                .await
+                .context("USB media pipe (:49201) closed before initial Pong")?;
+            if len == 0 {
+                continue;
+            }
+            if let Ok((hdr, _pt_len)) = rx_cipher.open_in_place(&mut init_pkt_buf[..len]) {
+                if hdr.stream_id == StreamId::Pong && hdr.seq == 0 {
+                    return Ok::<f32, anyhow::Error>(
+                        initial_ping_sent.elapsed().as_secs_f32() * 1000.0,
+                    );
+                }
+            }
+        }
+    })
+    .await
+    .context("USB media pipe (:49201) timed out waiting for initial Pong")??;
+
+    let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel(64);
+    let (ctrl_in_tx, ctrl_in_rx) = mpsc::channel(64);
+    let (media_out_tx, mut media_out_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (mic_tx, mic_rx) = mpsc::channel::<(bool, bool, Vec<u8>)>(64);
+    let (vid_tx, vid_rx) = mpsc::channel::<(MediaHeader, VideoFragHeader, Vec<u8>)>(128);
+    let tx_bytes = Arc::new(AtomicU64::new(0));
+    let rx_bytes = Arc::new(AtomicU64::new(0));
+    let rtt_ms_bits = Arc::new(AtomicU32::new(initial_rtt_ms.max(0.05).to_bits()));
+    let jitter_ms_bits = Arc::new(AtomicU32::new(0));
+    let dropped_video_frags = Arc::new(AtomicU64::new(0));
+    let last_rx_ms = Arc::new(AtomicU64::new(crate::monotonic_ms()));
+    let (disconnect_tx, disconnect_rx) = watch::channel::<Option<String>>(None);
+    let ping_sent_at = Arc::new(Mutex::new(None));
+
+    let mut tasks = spawn_encrypted_control_tasks(
+        ctrl_r,
+        ctrl_w,
+        hs.ctrl_tx_cipher,
+        hs.ctrl_rx_cipher,
+        ctrl_out_rx,
+        ctrl_in_tx,
+        Arc::clone(&last_rx_ms),
+        disconnect_tx.clone(),
+    );
+
+    // Dual-Pipe USB Whole-Frame Video Transport (:49203, 4-byte LE length-prefixed):
+    // Dedicated TCP socket isolates 1080p keyframes from 4 ms Speaker/Mic/PONG audio on :49201.
+    let video_addr = SocketAddr::new(target_ip, MEDIA_VIDEO_USB_PORT);
+    match connect_tcp_bound(video_addr, local_bind_ip, Duration::from_millis(600)).await {
+        Ok(video_stream) => {
+            let (video_r_raw, mut video_w) = video_stream.into_split();
+            let mut video_auth_buf = Vec::with_capacity(64);
+            video_auth_buf.extend_from_slice(&[0u8; 4]);
+            video_auth_buf.extend_from_slice(&build_ping_packet(1));
+            let video_auth_ok = match tx_cipher.seal_in_place_at(&mut video_auth_buf, 4) {
+                Ok(auth_len) => {
+                    let prefix = (auth_len as u32).to_le_bytes();
+                    video_auth_buf[0..4].copy_from_slice(&prefix);
+                    match video_w.write_all(&video_auth_buf).await {
+                        Ok(()) => true,
+                        Err(err) => {
+                            warn!("USB video pipe :{MEDIA_VIDEO_USB_PORT} auth write failed: {err:#}");
+                            false
                         }
                     }
-                    Err(err) => {
-                        warn!("USB video pipe :{MEDIA_VIDEO_USB_PORT} auth seal failed: {err:#}");
-                        false
-                    }
-                };
+                }
+                Err(err) => {
+                    warn!("USB video pipe :{MEDIA_VIDEO_USB_PORT} auth seal failed: {err:#}");
+                    false
+                }
+            };
 
-                if video_auth_ok {
-                    info!("Dedicated USB video pipe connected on 127.0.0.1:{MEDIA_VIDEO_USB_PORT}");
-                    let mut video_r = BufReader::with_capacity(256 * 1024, video_r_raw);
-                    let mut rx_video_cipher = MediaCipher::new_client(&hs.session_keys);
-                    let v_vid_tx = vid_tx.clone();
-                    let v_rx_counter = Arc::clone(&rx_bytes);
-                    let v_dropped = Arc::clone(&dropped_video_frags);
-                    tasks.push(tokio::spawn(async move {
-                        let _keep_video_w = video_w;
-                        let mut video_buf = vec![0u8; 256 * 1024];
-                        loop {
-                            match read_tcp_video_frame(&mut video_r, &mut video_buf).await {
-                                Ok(0) => continue,
-                                Ok(len) => {
-                                    v_rx_counter.fetch_add((4 + len) as u64, Ordering::Relaxed);
-                                    if let Ok((hdr, pt_len)) =
-                                        rx_video_cipher.open_in_place(&mut video_buf[..len])
+            if video_auth_ok {
+                info!("Dedicated USB video pipe connected on {video_addr}");
+                let mut video_r = BufReader::with_capacity(256 * 1024, video_r_raw);
+                let mut rx_video_cipher = MediaCipher::new_client(&hs.session_keys);
+                let v_vid_tx = vid_tx.clone();
+                let v_rx_counter = Arc::clone(&rx_bytes);
+                let v_dropped = Arc::clone(&dropped_video_frags);
+                let v_last_rx = Arc::clone(&last_rx_ms);
+                tasks.push(tokio::spawn(async move {
+                    let _keep_video_w = video_w;
+                    let mut video_buf = vec![0u8; 256 * 1024];
+                    loop {
+                        match read_tcp_video_frame(&mut video_r, &mut video_buf).await {
+                            Ok(0) => continue,
+                            Ok(len) => {
+                                v_rx_counter.fetch_add((4 + len) as u64, Ordering::Relaxed);
+                                if let Ok((hdr, pt_len)) =
+                                    rx_video_cipher.open_in_place(&mut video_buf[..len])
+                                {
+                                    v_last_rx.store(crate::monotonic_ms(), Ordering::Relaxed);
+                                    if hdr.stream_id == StreamId::VideoChunk
+                                        && pt_len >= VIDEO_FRAG_HEADER_LEN
                                     {
-                                        if hdr.stream_id == StreamId::VideoChunk
-                                            && pt_len >= VIDEO_FRAG_HEADER_LEN
-                                        {
-                                            let body = &video_buf
-                                                [MEDIA_HEADER_LEN..MEDIA_HEADER_LEN + pt_len];
-                                            if let Ok(frag) = VideoFragHeader::decode(
-                                                &body[..VIDEO_FRAG_HEADER_LEN],
-                                            ) {
-                                                if v_vid_tx
-                                                    .try_send((
-                                                        hdr,
-                                                        frag,
-                                                        body[VIDEO_FRAG_HEADER_LEN..].to_vec(),
-                                                    ))
-                                                    .is_err()
-                                                {
-                                                    v_dropped.fetch_add(1, Ordering::Relaxed);
-                                                }
+                                        let body = &video_buf
+                                            [MEDIA_HEADER_LEN..MEDIA_HEADER_LEN + pt_len];
+                                        if let Ok(frag) = VideoFragHeader::decode(
+                                            &body[..VIDEO_FRAG_HEADER_LEN],
+                                        ) {
+                                            if v_vid_tx
+                                                .try_send((
+                                                    hdr,
+                                                    frag,
+                                                    body[VIDEO_FRAG_HEADER_LEN..].to_vec(),
+                                                ))
+                                                .is_err()
+                                            {
+                                                v_dropped.fetch_add(1, Ordering::Relaxed);
                                             }
                                         }
                                     }
                                 }
-                                Err(_) => break,
                             }
-                        }
-                    }));
-                }
-            }
-            Ok(Err(err)) => {
-                warn!("USB video pipe :{MEDIA_VIDEO_USB_PORT} unavailable ({err}); falling back to :{MEDIA_SPEAKER_PORT}");
-            }
-            Err(_) => {
-                warn!("USB video pipe :{MEDIA_VIDEO_USB_PORT} connect timed out; falling back to :{MEDIA_SPEAKER_PORT}");
-            }
-        }
-
-        let tx_counter = Arc::clone(&tx_bytes);
-        tasks.push(tokio::spawn(async move {
-            while let Some(pkt) = media_out_rx.recv().await {
-                if pkt.len() < MEDIA_HEADER_LEN || pkt.len() + GCM_TAG_LEN > u16::MAX as usize {
-                    continue;
-                }
-                tx_buf.clear();
-                tx_buf.extend_from_slice(&[0u8; 2]);
-                tx_buf.extend_from_slice(&pkt);
-                let Ok(sealed_len) = tx_cipher.seal_in_place_at(&mut tx_buf, 2) else {
-                    continue;
-                };
-                let len_prefix = (sealed_len as u16).to_le_bytes();
-                tx_buf[0] = len_prefix[0];
-                tx_buf[1] = len_prefix[1];
-                if media_w.write_all(&tx_buf).await.is_err() {
-                    break;
-                }
-                tx_counter.fetch_add(tx_buf.len() as u64, Ordering::Relaxed);
-            }
-        }));
-
-        let rx_counter = Arc::clone(&rx_bytes);
-        let rx_ping = Arc::clone(&ping_sent_at);
-        let rx_rtt_bits = Arc::clone(&rtt_ms_bits);
-        let rx_jitter_bits = Arc::clone(&jitter_ms_bits);
-        let rx_dropped = Arc::clone(&dropped_video_frags);
-        tasks.push(tokio::spawn(async move {
-            let mut pkt_buf = vec![0u8; 4096];
-            let mut rtt = RttEstimator::default();
-            loop {
-                match read_tcp_media_frame(&mut media_r, &mut pkt_buf).await {
-                    Ok(0) => continue,
-                    Ok(len) => {
-                        rx_counter.fetch_add((2 + len) as u64, Ordering::Relaxed);
-                        if let Ok((hdr, pt_len)) = rx_cipher.open_in_place(&mut pkt_buf[..len]) {
-                            let body = &pkt_buf[MEDIA_HEADER_LEN..MEDIA_HEADER_LEN + pt_len];
-                            dispatch_decrypted_upstream(
-                                hdr,
-                                body,
-                                &mic_tx,
-                                &vid_tx,
-                                &rx_ping,
-                                &mut rtt,
-                                &rx_rtt_bits,
-                                &rx_jitter_bits,
-                                &rx_dropped,
-                            );
+                            Err(_) => break,
                         }
                     }
-                    Err(_) => break,
+                }));
+            }
+        }
+        Err(err) => {
+            warn!("USB video pipe {video_addr} unavailable ({err:#}); falling back to :{MEDIA_SPEAKER_PORT}");
+        }
+    }
+
+    let tx_counter = Arc::clone(&tx_bytes);
+    let media_tx_disc = disconnect_tx.clone();
+    tasks.push(tokio::spawn(async move {
+        while let Some(pkt) = media_out_rx.recv().await {
+            if pkt.len() < MEDIA_HEADER_LEN || pkt.len() + GCM_TAG_LEN > u16::MAX as usize {
+                continue;
+            }
+            tx_buf.clear();
+            tx_buf.extend_from_slice(&[0u8; 2]);
+            tx_buf.extend_from_slice(&pkt);
+            let Ok(sealed_len) = tx_cipher.seal_in_place_at(&mut tx_buf, 2) else {
+                continue;
+            };
+            let len_prefix = (sealed_len as u16).to_le_bytes();
+            tx_buf[0] = len_prefix[0];
+            tx_buf[1] = len_prefix[1];
+            if let Err(err) = media_w.write_all(&tx_buf).await {
+                warn!("USB media TCP write task exited: {err}");
+                signal_disconnect(&media_tx_disc, format!("media TCP write failed: {err}"));
+                break;
+            }
+            tx_counter.fetch_add(tx_buf.len() as u64, Ordering::Relaxed);
+        }
+    }));
+
+    let rx_counter = Arc::clone(&rx_bytes);
+    let rx_ping = Arc::clone(&ping_sent_at);
+    let rx_rtt_bits = Arc::clone(&rtt_ms_bits);
+    let rx_jitter_bits = Arc::clone(&jitter_ms_bits);
+    let rx_dropped = Arc::clone(&dropped_video_frags);
+    let rx_last_rx = Arc::clone(&last_rx_ms);
+    let media_rx_disc = disconnect_tx;
+    tasks.push(tokio::spawn(async move {
+        let mut pkt_buf = vec![0u8; 4096];
+        let mut rtt = RttEstimator::default();
+        rtt.record_sample(initial_rtt_ms);
+        loop {
+            match read_tcp_media_frame(&mut media_r, &mut pkt_buf).await {
+                Ok(0) => continue,
+                Ok(len) => {
+                    rx_counter.fetch_add((2 + len) as u64, Ordering::Relaxed);
+                    if let Ok((hdr, pt_len)) = rx_cipher.open_in_place(&mut pkt_buf[..len]) {
+                        rx_last_rx.store(crate::monotonic_ms(), Ordering::Relaxed);
+                        let body = &pkt_buf[MEDIA_HEADER_LEN..MEDIA_HEADER_LEN + pt_len];
+                        dispatch_decrypted_upstream(
+                            hdr,
+                            body,
+                            &mic_tx,
+                            &vid_tx,
+                            &rx_ping,
+                            &mut rtt,
+                            &rx_rtt_bits,
+                            &rx_jitter_bits,
+                            &rx_dropped,
+                        );
+                    }
+                }
+                Err(err) => {
+                    info!("USB media TCP read task exited: {err}");
+                    signal_disconnect(&media_rx_disc, format!("media TCP closed: {err}"));
+                    break;
                 }
             }
-        }));
+        }
+    }));
 
-        let transport = Arc::new(ActiveTransport {
-            is_usb: true,
-            control_tx: ctrl_out_tx,
-            media_tx: media_out_tx,
-            ping_sent_at,
-        });
+    let transport = Arc::new(ActiveTransport {
+        is_usb: true,
+        control_tx: ctrl_out_tx,
+        media_tx: media_out_tx,
+        ping_sent_at,
+    });
 
-        Ok(ConnectedSession {
-            transport,
-            control_rx: ctrl_in_rx,
-            mic_rx,
-            video_rx: vid_rx,
-            device_id: hs.device_id,
-            device_name: hs.device_name,
-            android_api: hs.android_api,
-            tx_bytes,
-            rx_bytes,
-            rtt_ms_bits,
-            jitter_ms_bits,
-            dropped_video_frags,
-            tasks,
-        })
-    }
+    Ok(ConnectedSession {
+        transport,
+        control_rx: ctrl_in_rx,
+        mic_rx,
+        video_rx: vid_rx,
+        device_id: hs.device_id,
+        device_name: hs.device_name,
+        android_api: hs.android_api,
+        peer_app_version: hs.peer_app_version,
+        tx_bytes,
+        rx_bytes,
+        rtt_ms_bits,
+        jitter_ms_bits,
+        dropped_video_frags,
+        last_rx_ms,
+        disconnect_rx,
+        tasks,
+    })
 }
 
-/// Low-latency Wi-Fi transport: encrypted TCP `:49200` control + AES-256-GCM DSCP EF UDP media.
-pub struct LanUdpTransport;
+/// Primary wired USB transport over Local-Only USB Tethering (`Remote NDIS` / `UsbNcm`, zero ADB)
+/// using Dual-Pipe AES-256-GCM `TCP_NODELAY` bound strictly to the USB NIC's local IPv4 address.
+pub struct UsbTetherTransport;
 
-impl LanUdpTransport {
+impl UsbTetherTransport {
     pub async fn connect(
         host: &str,
         control_port: u16,
+        local_bind_ip: Option<Ipv4Addr>,
         trust_store: &Mutex<TrustStore>,
         pairing_pin: Option<String>,
     ) -> Result<ConnectedSession> {
-        // Security (M-04): restrict Wi-Fi connections to private LAN / link-local / loopback IP literals.
         let ip: IpAddr = host
             .trim()
             .parse()
-            .with_context(|| format!("Wi-Fi host '{host}' must be a valid local LAN IP address"))?;
+            .with_context(|| format!("USB Tether host '{host}' must be a valid private IP address"))?;
         if !is_allowed_lan_ip(ip) {
-            bail!("Refusing Wi-Fi connection to non-LAN IP address: {ip}");
+            bail!("Refusing USB Tether connection to non-private IP address: {ip}");
         }
         if control_port == 0 {
             bail!("invalid control port 0");
         }
-
-        let speaker_sock = bind_dscp_udp(0)?;
-        let upstream_sock = match bind_dscp_udp(MEDIA_UPSTREAM_PORT) {
-            Ok(s) => s,
-            Err(err) => {
-                warn!("could not bind UDP :{MEDIA_UPSTREAM_PORT} ({err:#}); falling back to ephemeral port");
-                bind_dscp_udp(0)?
+        if let Some(pc_ip) = local_bind_ip {
+            if !pc_ip.is_private() && !pc_ip.is_loopback() {
+                bail!("Refusing USB Tether local bind to non-private IP: {pc_ip}");
             }
-        };
-        let actual_upstream_port = upstream_sock.local_addr()?.port();
-
-        let ctrl_stream = TcpStream::connect(SocketAddr::new(ip, control_port))
-            .await
-            .with_context(|| format!("Wi-Fi control TCP connect to {ip}:{control_port} failed"))?;
-        ctrl_stream.set_nodelay(true)?;
-        let peer_ip = ctrl_stream.peer_addr()?.ip();
-
-        let (mut ctrl_r, mut ctrl_w) = ctrl_stream.into_split();
-        let hs = authenticated_control_handshake(
-            &mut ctrl_r,
-            &mut ctrl_w,
-            trust_store,
-            pairing_pin.as_deref(),
-            actual_upstream_port,
-        )
-        .await?;
-
-        let tx_cipher = Arc::new(MediaCipher::new_client(&hs.session_keys));
-        let mut rx_cipher = MediaCipher::new_client(&hs.session_keys);
-        let speaker_target = SocketAddr::new(peer_ip, MEDIA_SPEAKER_PORT);
-        speaker_sock
-            .connect(speaker_target)
-            .await
-            .with_context(|| format!("UDP connect to speaker endpoint {speaker_target} failed"))?;
-
-        let (ctrl_out_tx, ctrl_out_rx) = mpsc::channel(64);
-        let (ctrl_in_tx, ctrl_in_rx) = mpsc::channel(64);
-        let (media_out_tx, mut media_out_rx) = mpsc::channel::<Vec<u8>>(128);
-        let (mic_tx, mic_rx) = mpsc::channel::<(bool, bool, Vec<u8>)>(64);
-        let (vid_tx, vid_rx) = mpsc::channel::<(MediaHeader, VideoFragHeader, Vec<u8>)>(128);
-        let tx_bytes = Arc::new(AtomicU64::new(0));
-        let rx_bytes = Arc::new(AtomicU64::new(0));
-        let rtt_ms_bits = Arc::new(AtomicU32::new(0));
-        let jitter_ms_bits = Arc::new(AtomicU32::new(0));
-        let dropped_video_frags = Arc::new(AtomicU64::new(0));
-        let ping_sent_at = Arc::new(Mutex::new(None));
-
-        let mut tasks = spawn_encrypted_control_tasks(
-            ctrl_r,
-            ctrl_w,
-            hs.ctrl_tx_cipher,
-            hs.ctrl_rx_cipher,
-            ctrl_out_rx,
-            ctrl_in_tx,
-        );
-
-        let tx_counter = Arc::clone(&tx_bytes);
-        tasks.push(tokio::spawn(async move {
-            let mut tx_buf = Vec::with_capacity(2048);
-            while let Some(pkt) = media_out_rx.recv().await {
-                tx_buf.clear();
-                tx_buf.extend_from_slice(&pkt);
-                if tx_cipher.seal_in_place(&mut tx_buf).is_err() {
-                    continue;
-                }
-                if let Ok(sent) = speaker_sock.send(&tx_buf).await {
-                    tx_counter.fetch_add(sent as u64, Ordering::Relaxed);
-                }
-            }
-        }));
-
-        let rx_counter = Arc::clone(&rx_bytes);
-        let rx_ping = Arc::clone(&ping_sent_at);
-        let rx_rtt_bits = Arc::clone(&rtt_ms_bits);
-        let rx_jitter_bits = Arc::clone(&jitter_ms_bits);
-        let rx_dropped = Arc::clone(&dropped_video_frags);
-        tasks.push(tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            let mut rtt = RttEstimator::default();
-            loop {
-                match upstream_sock.recv_from(&mut buf).await {
-                    Ok((n, src)) => {
-                        // Security (C-04): drop any UDP datagram not from our authenticated peer IP,
-                        // AND require AES-256-GCM authentication + anti-replay check!
-                        if src.ip() != peer_ip {
-                            continue;
-                        }
-                        if let Ok((hdr, pt_len)) = rx_cipher.open_in_place(&mut buf[..n]) {
-                            rx_counter.fetch_add(n as u64, Ordering::Relaxed);
-                            let body = &buf[MEDIA_HEADER_LEN..MEDIA_HEADER_LEN + pt_len];
-                            dispatch_decrypted_upstream(
-                                hdr,
-                                body,
-                                &mic_tx,
-                                &vid_tx,
-                                &rx_ping,
-                                &mut rtt,
-                                &rx_rtt_bits,
-                                &rx_jitter_bits,
-                                &rx_dropped,
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        warn!("Wi-Fi upstream UDP recv error: {err}");
-                        break;
+            if let IpAddr::V4(target_v4) = ip {
+                let pc_str = pc_ip.to_string();
+                let adapters = crate::usb_tether::detect_usb_tether_adapters();
+                if let Some(ad) = adapters.iter().find(|a| a.pc_ip == pc_str) {
+                    if !crate::usb_tether::is_same_ipv4_subnet(pc_ip, ad.prefix_len, target_v4) {
+                        bail!(
+                            "Refusing USB Tether connection: target {target_v4} is outside USB adapter subnet {pc_ip}/{}",
+                            ad.prefix_len
+                        );
                     }
                 }
             }
-        }));
+        }
 
-        let transport = Arc::new(ActiveTransport {
-            is_usb: false,
-            control_tx: ctrl_out_tx,
-            media_tx: media_out_tx,
-            ping_sent_at,
-        });
-
-        Ok(ConnectedSession {
-            transport,
-            control_rx: ctrl_in_rx,
-            mic_rx,
-            video_rx: vid_rx,
-            device_id: hs.device_id,
-            device_name: hs.device_name,
-            android_api: hs.android_api,
-            tx_bytes,
-            rx_bytes,
-            rtt_ms_bits,
-            jitter_ms_bits,
-            dropped_video_frags,
-            tasks,
-        })
+        connect_dual_pipe_tcp(ip, control_port, local_bind_ip, trust_store, pairing_pin).await
     }
 }
 
@@ -1114,6 +994,7 @@ pub fn build_ping_packet(seq: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nectada_proto::CONTROL_PORT;
 
     #[test]
     fn rtt_estimator_smooths_rtt_and_jitter() {
@@ -1197,5 +1078,64 @@ mod tests {
 
         let err = read_tcp_video_frame(&mut cursor, &mut buf).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn tcp_bound_binds_local_interface_and_roundtrips_media_frame() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+            let mut buf = vec![0u8; 128];
+            let n = read_tcp_media_frame(&mut sock, &mut buf).await.unwrap();
+            buf[..n].to_vec()
+        });
+
+        let mut client = connect_tcp_bound(
+            addr,
+            Some(Ipv4Addr::LOCALHOST),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("bound TCP connect should succeed");
+        assert_eq!(client.local_addr().unwrap().ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+
+        let payload = vec![0x5Au8; MEDIA_HEADER_LEN + GCM_TAG_LEN + 8];
+        let mut wire = Vec::with_capacity(2 + payload.len());
+        wire.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        wire.extend_from_slice(&payload);
+        client.write_all(&wire).await.unwrap();
+
+        let received = server.await.unwrap();
+        assert_eq!(received, payload);
+    }
+
+    #[tokio::test]
+    async fn usb_tether_transport_rejects_public_ip_and_zero_port() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nectada_tether_tr_test_{}.json",
+            nectada_proto::crypto::generate_hex_id()
+        ));
+        let store = Mutex::new(TrustStore::load_from(tmp.clone()));
+
+        assert!(UsbTetherTransport::connect("8.8.8.8", CONTROL_PORT, None, &store, None)
+            .await
+            .is_err());
+        assert!(UsbTetherTransport::connect("192.168.42.129", 0, None, &store, None)
+            .await
+            .is_err());
+        assert!(UsbTetherTransport::connect(
+            "192.168.42.129",
+            CONTROL_PORT,
+            Some(Ipv4Addr::new(8, 8, 4, 4)),
+            &store,
+            None
+        )
+        .await
+        .is_err());
+
+        let _ = std::fs::remove_file(tmp);
     }
 }

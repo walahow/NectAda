@@ -5,6 +5,7 @@ import type {
   AudioDeviceInfo,
   AudioLevelSnapshot,
   CameraLens,
+  CustomDockMacro,
   DiscoveredDevice,
   LatencyMode,
   LinkKind,
@@ -12,9 +13,91 @@ import type {
   RawPreviewFrame,
   TelemetrySnapshot,
   TrustedDeviceInfo,
+  UpdateCheckResult,
+  UsbTetherStatus,
   VideoCodec,
   VideoPreset,
 } from '../types/nectada';
+
+const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0';
+const MOCK_MACROS_STORAGE_KEY = 'nectada.dock_macros.v1';
+
+const DEFAULT_MOCK_MACROS: CustomDockMacro[] = [
+  {
+    id: 'default_escape',
+    label: 'ESC',
+    sublabel: 'KEY',
+    accent: 'neutral',
+    action: { kind: 'preset', preset: 'escape' },
+  },
+  {
+    id: 'default_snip',
+    label: 'SNIP',
+    sublabel: 'WIN+SHIFT+S',
+    accent: 'neutral',
+    action: { kind: 'preset', preset: 'snip' },
+  },
+  {
+    id: 'default_task_view',
+    label: 'TASK VIEW',
+    sublabel: 'WIN+TAB',
+    accent: 'neutral',
+    action: { kind: 'preset', preset: 'task_view' },
+  },
+  {
+    id: 'default_emoji',
+    label: 'EMOJI',
+    sublabel: 'WIN+.',
+    accent: 'neutral',
+    action: { kind: 'preset', preset: 'emoji' },
+  },
+  {
+    id: 'default_desktop',
+    label: 'DESKTOP',
+    sublabel: 'WIN+D',
+    accent: 'neutral',
+    action: { kind: 'preset', preset: 'show_desktop' },
+  },
+  {
+    id: 'default_lock_pc',
+    label: 'LOCK PC',
+    sublabel: 'WIN+L',
+    accent: 'amber',
+    action: { kind: 'preset', preset: 'lock_pc' },
+  },
+];
+
+function cloneMacros(macros: CustomDockMacro[]): CustomDockMacro[] {
+  return macros.map((m) => ({
+    ...m,
+    action:
+      m.action.kind === 'hotkey'
+        ? { kind: 'hotkey', modifiers: [...m.action.modifiers], key: m.action.key }
+        : { ...m.action },
+  }));
+}
+
+function loadMockMacros(): CustomDockMacro[] {
+  try {
+    const raw = window.localStorage.getItem(MOCK_MACROS_STORAGE_KEY);
+    if (!raw) return cloneMacros(DEFAULT_MOCK_MACROS);
+    const parsed = JSON.parse(raw) as CustomDockMacro[];
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      return cloneMacros(DEFAULT_MOCK_MACROS);
+    }
+    return cloneMacros(parsed.slice(0, 8));
+  } catch {
+    return cloneMacros(DEFAULT_MOCK_MACROS);
+  }
+}
+
+function saveMockMacros(macros: CustomDockMacro[]): void {
+  try {
+    window.localStorage.setItem(MOCK_MACROS_STORAGE_KEY, JSON.stringify(macros));
+  } catch {
+    // Ignore storage quota errors in mock browser mode
+  }
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -47,9 +130,33 @@ const mockState = {
   lockAeAf: false,
   runInBackground: true,
   launchOnStartup: false,
+  autoConnectUsbTether: true,
+  tetherGuardInstalled: true,
+  tetherGuardPaused: false,
+  dockMacros: null as CustomDockMacro[] | null,
   probeSeq: 100,
   frameCounter: 0,
 };
+
+function getMockUsbTetherStatus(): UsbTetherStatus {
+  const localOnly = mockState.tetherGuardInstalled && !mockState.tetherGuardPaused;
+  return {
+    guard_installed: mockState.tetherGuardInstalled,
+    guard_paused: mockState.tetherGuardPaused,
+    adapters: [
+      {
+        interface_index: 19,
+        friendly_name: 'Ethernet 3',
+        description: 'Remote NDIS based Internet Sharing Device',
+        pc_ip: '192.168.42.10',
+        prefix_len: 24,
+        phone_ip: '192.168.42.129',
+        has_default_gateway: !localOnly,
+        interface_metric: localOnly ? 9999 : 25,
+      },
+    ],
+  };
+}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = '';
@@ -63,7 +170,7 @@ function bytesToBase64(bytes: Uint8Array): string {
 function getMockTelemetry(): TelemetrySnapshot {
   const t = performance.now() / 1000;
   const active = mockState.connected;
-  const isUsb = mockState.linkKind === 'usb';
+  const isUsb = mockState.linkKind === 'usb_tether';
   const baseRtt = isUsb ? 14.2 : 26.8;
   const jitter = active ? (isUsb ? 0.6 + Math.sin(t * 2.3) * 0.2 : 1.9 + Math.sin(t * 1.9) * 0.5) : 0;
   const targetBuf =
@@ -119,6 +226,13 @@ function getMockTelemetry(): TelemetrySnapshot {
     sample_rate: 48_000,
     bit_depth: mockState.speakerPcm24 ? 24 : 16,
     mic_test_state: 'idle',
+    usb_tether_local_only:
+      active && mockState.linkKind === 'usb_tether'
+        ? mockState.tetherGuardInstalled && !mockState.tetherGuardPaused
+        : null,
+    app_version: APP_VERSION,
+    peer_app_version: active ? APP_VERSION : null,
+    version_mismatch: false,
   };
 }
 
@@ -205,49 +319,73 @@ export async function discoverDevices(): Promise<DiscoveredDevice[]> {
   if (isTauriRuntime()) {
     return invoke<DiscoveredDevice[]>('discover_devices');
   }
+  const localOnly = mockState.tetherGuardInstalled && !mockState.tetherGuardPaused;
   return [
     {
-      name: 'Pixel 8 Pro (ADB USB)',
-      host: '127.0.0.1',
+      name: 'Infinix HOT 60 Pro+ (USB Tether)',
+      host: '192.168.42.129',
       port: 49200,
-      link_kind: 'usb',
-      serial: '38241FDJH0042A',
-    },
-    {
-      name: 'Galaxy S24 (5 GHz mDNS)',
-      host: '192.168.1.48',
-      port: 49200,
-      link_kind: 'wifi',
+      link_kind: 'usb_tether',
       serial: null,
+      local_bind_ip: '192.168.42.10',
+      local_only: localOnly,
     },
   ];
 }
 
-export async function connectUsb(
-  serial: string | null,
-  pairingPin?: string | null
-): Promise<void> {
-  const cleanPin = pairingPin?.trim() ? pairingPin.trim() : null;
-  if (isTauriRuntime()) {
-    return invoke<void>('connect_usb', { serial, pairingPin: cleanPin });
-  }
-  mockState.connected = true;
-  mockState.linkKind = 'usb';
-  mockState.deviceName = serial ? `ADB (${serial.slice(0, 8)})` : 'Android USB Device';
-}
-
-export async function connectWifi(
+export async function connectUsbTether(
   host: string,
   port: number,
+  localBindIp: string | null,
   pairingPin?: string | null
 ): Promise<void> {
   const cleanPin = pairingPin?.trim() ? pairingPin.trim() : null;
   if (isTauriRuntime()) {
-    return invoke<void>('connect_wifi', { host, port, pairingPin: cleanPin });
+    return invoke<void>('connect_usb_tether', { host, port, localBindIp, pairingPin: cleanPin });
   }
   mockState.connected = true;
-  mockState.linkKind = 'wifi';
-  mockState.deviceName = `${host}:${port}`;
+  mockState.linkKind = 'usb_tether';
+  mockState.deviceName = `${host} (USB Tether)`;
+}
+
+export async function getUsbTetherStatus(): Promise<UsbTetherStatus> {
+  if (isTauriRuntime()) {
+    return invoke<UsbTetherStatus>('get_usb_tether_status');
+  }
+  return getMockUsbTetherStatus();
+}
+
+export async function installTetherGuard(): Promise<UsbTetherStatus> {
+  if (isTauriRuntime()) {
+    return invoke<UsbTetherStatus>('install_tether_guard');
+  }
+  mockState.tetherGuardInstalled = true;
+  mockState.tetherGuardPaused = false;
+  return getMockUsbTetherStatus();
+}
+
+export async function uninstallTetherGuard(): Promise<UsbTetherStatus> {
+  if (isTauriRuntime()) {
+    return invoke<UsbTetherStatus>('uninstall_tether_guard');
+  }
+  mockState.tetherGuardInstalled = false;
+  mockState.tetherGuardPaused = false;
+  return getMockUsbTetherStatus();
+}
+
+export async function setAutoConnectUsbTether(enabled: boolean): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('set_auto_connect_usb_tether', { enabled });
+  }
+  mockState.autoConnectUsbTether = enabled;
+}
+
+export async function setTetherGuardPaused(paused: boolean): Promise<UsbTetherStatus> {
+  if (isTauriRuntime()) {
+    return invoke<UsbTetherStatus>('set_tether_guard_paused', { paused });
+  }
+  mockState.tetherGuardPaused = paused;
+  return getMockUsbTetherStatus();
 }
 
 export async function listTrustedDevices(): Promise<TrustedDeviceInfo[]> {
@@ -409,13 +547,6 @@ export async function getLatestPreviewFrameRaw(): Promise<RawPreviewFrame | null
   return buildMockPreviewFrameRaw();
 }
 
-export async function getLocalPairingUri(): Promise<string> {
-  if (isTauriRuntime()) {
-    return invoke<string>('get_local_pairing_uri');
-  }
-  return 'nectada://192.168.1.20:49200';
-}
-
 export async function getLaunchOnStartup(): Promise<boolean> {
   if (isTauriRuntime()) {
     return invoke<boolean>('get_launch_on_startup');
@@ -458,6 +589,7 @@ export async function getAppSettings(): Promise<AppSettings> {
       lock_ae_af: mockState.lockAeAf,
     },
     run_in_background: mockState.runInBackground,
+    auto_connect_usb_tether: mockState.autoConnectUsbTether,
   };
   try {
     const raw = window.localStorage.getItem('nectada.settings.v1');
@@ -486,6 +618,7 @@ export async function getAppSettings(): Promise<AppSettings> {
         lockAeAf: boolean;
       }>;
       runInBackground?: boolean;
+      autoConnectUsbTether?: boolean;
     };
     return {
       speaker: {
@@ -512,6 +645,8 @@ export async function getAppSettings(): Promise<AppSettings> {
         lock_ae_af: parsed.camera?.lockAeAf ?? fallback.camera.lock_ae_af,
       },
       run_in_background: parsed.runInBackground ?? fallback.run_in_background,
+      auto_connect_usb_tether:
+        parsed.autoConnectUsbTether ?? fallback.auto_connect_usb_tether,
     };
   } catch {
     return fallback;
@@ -535,6 +670,82 @@ export async function quitApp(): Promise<void> {
   if (isTauriRuntime()) {
     return invoke<void>('quit_app');
   }
+}
+
+export async function getDockMacros(): Promise<CustomDockMacro[]> {
+  if (isTauriRuntime()) {
+    return invoke<CustomDockMacro[]>('get_dock_macros');
+  }
+  if (!mockState.dockMacros) {
+    mockState.dockMacros = loadMockMacros();
+  }
+  return cloneMacros(mockState.dockMacros);
+}
+
+export async function setDockMacros(macros: CustomDockMacro[]): Promise<CustomDockMacro[]> {
+  if (isTauriRuntime()) {
+    return invoke<CustomDockMacro[]>('set_dock_macros', { macros });
+  }
+  const sanitized = cloneMacros(macros.slice(0, 8)).map((m, idx) => ({
+    ...m,
+    id: m.id.trim() || `macro_${idx + 1}`,
+    label: m.label.trim().slice(0, 18) || `MACRO ${idx + 1}`,
+    sublabel: m.sublabel.trim().slice(0, 20),
+  }));
+  mockState.dockMacros = sanitized;
+  saveMockMacros(sanitized);
+  return cloneMacros(sanitized);
+}
+
+export async function resetDockMacros(): Promise<CustomDockMacro[]> {
+  if (isTauriRuntime()) {
+    return invoke<CustomDockMacro[]>('reset_dock_macros');
+  }
+  const defaults = cloneMacros(DEFAULT_MOCK_MACROS);
+  mockState.dockMacros = defaults;
+  saveMockMacros(defaults);
+  return cloneMacros(defaults);
+}
+
+export async function browseMacroApp(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    return invoke<string | null>('browse_macro_app');
+  }
+  return 'C:\\Windows\\System32\\notepad.exe';
+}
+
+export async function getDiagnosticsReport(): Promise<string> {
+  if (isTauriRuntime()) {
+    return invoke<string>('get_diagnostics_report');
+  }
+  const snap = getMockTelemetry();
+  return [
+    '=== NectAda Diagnostics Report (Simulated Browser Mode) ===',
+    `Timestamp: ${new Date().toISOString()}`,
+    `App Version: v${snap.app_version}`,
+    `Connected: ${snap.connected}`,
+    `Peer Version: ${snap.peer_app_version ?? 'N/A'}`,
+    `Version Mismatch: ${snap.version_mismatch}`,
+    `Link Kind: ${snap.link_kind ?? 'none'}`,
+    `Tether Guard: ${mockState.tetherGuardInstalled ? (mockState.tetherGuardPaused ? 'paused' : 'installed') : 'not_installed'}`,
+    `Speaker Active: ${snap.speaker_active} (${snap.sample_rate}Hz / ${snap.bit_depth}-bit)`,
+    `Mic Active: ${snap.mic_active}`,
+    `Camera Active: ${snap.camera_active} (VCam registered: ${snap.vcam_registered})`,
+  ].join('\n');
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (isTauriRuntime()) {
+    return invoke<UpdateCheckResult>('check_for_updates');
+  }
+  return {
+    current_version: APP_VERSION,
+    latest_version: APP_VERSION,
+    update_available: false,
+    release_url: 'https://github.com/walahow/NectAda/releases/latest',
+    release_notes_preview: null,
+    error: null,
+  };
 }
 
 export async function subscribeTelemetry(
@@ -576,4 +787,26 @@ export async function subscribeAudioLevels(
     }
   }, 50);
   return () => window.clearInterval(timer);
+}
+
+export async function subscribeUsbTetherStatus(
+  cb: (status: UsbTetherStatus) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<UsbTetherStatus>('usb-tether-changed', (event) => {
+      cb(event.payload);
+    });
+  }
+  return () => {};
+}
+
+export async function subscribeSettingsChanged(
+  cb: (settings: AppSettings) => void
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return listen<AppSettings>('settings-changed', (event) => {
+      cb(event.payload);
+    });
+  }
+  return () => {};
 }

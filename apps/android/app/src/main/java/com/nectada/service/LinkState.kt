@@ -1,9 +1,14 @@
 package com.nectada.service
 
+import com.nectada.BuildConfig
+import com.nectada.net.CameraLens
+import com.nectada.net.ClipboardKind
+import com.nectada.net.DockMacroButton
 import com.nectada.net.LatencyMode
 import com.nectada.net.NectAdaProto
 import com.nectada.net.VideoCodec
 import com.nectada.net.VideoPreset
+import com.nectada.net.defaultDockMacroButtons
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,21 +17,38 @@ import kotlinx.coroutines.flow.update
 enum class LinkStatus(val label: String) {
     IDLE("IDLE"),
     LISTENING("LISTENING"),
-    USB_LINK("USB LINK"),
-    WIFI_LINK("WI-FI LINK"),
+    USB_TETHER_LINK("USB TETHER"),
     ERROR("ERROR")
 }
 
+data class DockUiState(
+    val speakerEnabled: Boolean = false,
+    val micEnabled: Boolean = false,
+    val cameraEnabled: Boolean = false,
+    val torchEnabled: Boolean = false,
+    val lens: CameraLens = CameraLens.FRONT,
+    val mediaSource: String? = null,
+    val mediaTitle: String? = null,
+    val mediaArtist: String? = null,
+    val mediaPlaying: Boolean = false,
+    val clipboardKind: ClipboardKind = ClipboardKind.EMPTY,
+    val clipboardPreview: String? = null,
+    val customMacros: List<DockMacroButton> = defaultDockMacroButtons(),
+    val customMacrosSynced: Boolean = false
+)
+
 data class LinkUiState(
+    val appVersion: String = BuildConfig.VERSION_NAME,
+    val peerAppVersion: String? = null,
+    val versionMismatch: Boolean = false,
     val serviceRunning: Boolean = false,
     val status: LinkStatus = LinkStatus.IDLE,
     val localIp: String = "0.0.0.0",
+    val usbTetherIp: String? = null,
     val controlPort: Int = NectAdaProto.CONTROL_PORT,
-    val wifiModeEnabled: Boolean = false, // Safe default: USB ONLY (127.0.0.1, no Wi-Fi/mDNS exposure)
     val encrypted: Boolean = false,
     val pairingPin: String = "------",
     val trustedPcCount: Int = 0,
-    val mdnsActive: Boolean = false,
     val hostName: String? = null,
     val speakerEnabled: Boolean = false,
     val micEnabled: Boolean = false,
@@ -45,11 +67,12 @@ data class LinkUiState(
     val bypassChargingHint: Boolean = false,
     val batteryOptIgnored: Boolean = true,
     val oledBlackout: Boolean = false,
+    val dock: DockUiState = DockUiState(),
     val lastImpulseProbeId: Long? = null,
-    val statusDetail: String = "Ready (USB-Only Safe Mode)"
+    val statusDetail: String = "Ready (USB Tethering Only)"
 ) {
     val isLinked: Boolean
-        get() = status == LinkStatus.USB_LINK || status == LinkStatus.WIFI_LINK
+        get() = status == LinkStatus.USB_TETHER_LINK
 
     fun formatCameraLabel(enabled: Boolean, width: Int, height: Int, fps: Int, codec: VideoCodec, preset: VideoPreset): String {
         if (!enabled) return "${height}P$fps · OFF"

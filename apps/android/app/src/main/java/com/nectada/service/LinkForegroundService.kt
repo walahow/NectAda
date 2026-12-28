@@ -14,9 +14,6 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkRequest
-import android.net.nsd.NsdManager
-import android.net.nsd.NsdServiceInfo
-import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.IBinder
@@ -26,6 +23,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.nectada.BuildConfig
 import com.nectada.MainActivity
 import com.nectada.R
 import com.nectada.audio.AudioBridge
@@ -34,27 +32,30 @@ import com.nectada.camera.LowLatencyCamera
 import com.nectada.net.AndroidTrustStore
 import com.nectada.net.AuthMode
 import com.nectada.net.ControlMessage
+import com.nectada.net.DockAction
 import com.nectada.net.LatencyMode
 import com.nectada.net.NectAdaCrypto
 import com.nectada.net.NectAdaProto
 import com.nectada.net.NetworkInfo
+import com.nectada.net.StratagemDir
 import com.nectada.net.VideoPreset
+import com.nectada.net.defaultDockMacroButtons
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.IOException
 import java.io.OutputStream
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -71,23 +72,16 @@ class LinkForegroundService : Service() {
     private val usbLock = Any()
     private val usbVideoLock = Any()
     private val controlWriteLock = Any()
-    private val udpAudioLock = Any()
-    private val udpVideoLock = Any()
     private val sessionLock = Any()
     private val cameraControlLock = Any()
+    private val tetherListenerLock = Any()
     private val micActiveLock = ReentrantLock()
     private val micActiveSignal = micActiveLock.newCondition()
 
     private lateinit var trustStore: AndroidTrustStore
 
     @Volatile
-    private var wifiModeEnabled: Boolean = false
-
-    @Volatile
     private var pairingPin: String = NectAdaCrypto.generateSixDigitPin()
-
-    @Volatile
-    private var controlServer: ServerSocket? = null
 
     @Volatile
     private var controlSocket: Socket? = null
@@ -105,16 +99,10 @@ class LinkForegroundService : Service() {
     private var activeClientId: String? = null
 
     @Volatile
-    private var usbServer: ServerSocket? = null
-
-    @Volatile
     private var usbSocket: Socket? = null
 
     @Volatile
     private var usbOut: OutputStream? = null
-
-    @Volatile
-    private var usbVideoServer: ServerSocket? = null
 
     @Volatile
     private var usbVideoSocket: Socket? = null
@@ -123,22 +111,38 @@ class LinkForegroundService : Service() {
     private var usbVideoOut: BufferedOutputStream? = null
 
     @Volatile
-    private var udpRecvSocket: DatagramSocket? = null
-
-    @Volatile
-    private var udpAudioSocket: DatagramSocket? = null
-
-    @Volatile
-    private var udpVideoSocket: DatagramSocket? = null
-
-    @Volatile
     private var pcAddress: InetAddress? = null
 
     @Volatile
-    private var pcUpstreamUdpPort: Int = NectAdaProto.MEDIA_UPSTREAM_PORT
+    private var pcControlIsUsbTether: Boolean = false
 
     @Volatile
-    private var pcControlIsLoopback: Boolean = false
+    private var cachedUsbTether: NetworkInfo.TetherInterfaceInfo? = null
+
+    private inner class UsbTetherListenerGroup {
+        var boundIp: String? = null
+        var tetherControlServer: ServerSocket? = null
+        var tetherMediaServer: ServerSocket? = null
+        var tetherVideoServer: ServerSocket? = null
+        var controlAcceptor: Thread? = null
+        var mediaAcceptor: Thread? = null
+        var videoAcceptor: Thread? = null
+
+        fun closeAllLocked() {
+            runCatching { tetherControlServer?.close() }
+            runCatching { tetherMediaServer?.close() }
+            runCatching { tetherVideoServer?.close() }
+            tetherControlServer = null
+            tetherMediaServer = null
+            tetherVideoServer = null
+            boundIp = null
+            controlAcceptor = null
+            mediaAcceptor = null
+            videoAcceptor = null
+        }
+    }
+
+    private val tetherListeners = UsbTetherListenerGroup()
 
     @Volatile
     private var speakerWanted: Boolean = false
@@ -194,10 +198,6 @@ class LinkForegroundService : Service() {
     // Pre-allocated 4-byte LE length prefix for dedicated USB video pipe (`:49203`), guarded by `usbVideoLock`
     private val usbVideoLenBuf = ByteArray(4)
 
-    // Reusable DatagramPackets for split WMM AC_VO (audio/pong) and AC_VI (video) sockets
-    private val udpAudioTxPacket = DatagramPacket(EMPTY_BYTES, 0)
-    private val udpVideoTxPacket = DatagramPacket(EMPTY_BYTES, 0)
-
     // Reusable video fragment & encryption buffers owned exclusively by the MediaCodec callback thread
     private var videoFragBuf = ByteArray(
         NectAdaProto.MEDIA_HEADER_LEN +
@@ -217,6 +217,15 @@ class LinkForegroundService : Service() {
             updateBatteryFromIntent(intent)
         }
     }
+    private var tetherReceiverRegistered = false
+    private val tetherReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            Thread({ syncUsbTetherListeners() }, "NectAdaTetherSync").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var thermalPowerManager: PowerManager? = null
@@ -225,31 +234,30 @@ class LinkForegroundService : Service() {
     private data class FailureRecord(val failures: Int, val blockedUntilMs: Long)
     private val authFailures = ConcurrentHashMap<String, FailureRecord>()
 
-    private var nsdManager: NsdManager? = null
-    private var nsdListener: NsdManager.RegistrationListener? = null
-    private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var controlThread: Thread? = null
-    private var usbThread: Thread? = null
-    private var usbVideoThread: Thread? = null
-    private var udpThread: Thread? = null
     private var micThread: Thread? = null
     private var telemetryScheduler: ScheduledExecutorService? = null
+    private var dockSendExecutor: ExecutorService? = null
     private var camera: LowLatencyCamera? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance.set(this)
+        dockSendExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "nectada-dock-tx").apply { isDaemon = true }
+        }
         ensureNotificationChannel(this)
         trustStore = AndroidTrustStore(applicationContext)
         pairingPin = NectAdaCrypto.generateSixDigitPin()
+        cachedUsbTether = NetworkInfo.getUsbTetherInterface()
         LinkStateRepository.update {
             it.copy(
+                usbTetherIp = cachedUsbTether?.ip,
                 pairingPin = pairingPin,
-                trustedPcCount = trustStore.trustedCount(),
-                wifiModeEnabled = wifiModeEnabled
+                trustedPcCount = trustStore.trustedCount()
             )
         }
         camera = LowLatencyCamera(
@@ -298,26 +306,8 @@ class LinkForegroundService : Service() {
                 }
                 return START_NOT_STICKY
             }
-            ACTION_SET_WIFI_MODE -> {
-                val wantWifi = intent.getBooleanExtra(EXTRA_WIFI_ENABLED, false)
-                if (wantWifi != wifiModeEnabled) {
-                    wifiModeEnabled = wantWifi
-                    LinkStateRepository.update { it.copy(wifiModeEnabled = wantWifi) }
-                    if (running.get()) {
-                        stopBridge()
-                        promoteToForeground()
-                        if (running.compareAndSet(false, true)) {
-                            startBridge()
-                        }
-                    }
-                }
-                return START_NOT_STICKY
-            }
         }
 
-        if (intent?.hasExtra(EXTRA_WIFI_ENABLED) == true) {
-            wifiModeEnabled = intent.getBooleanExtra(EXTRA_WIFI_ENABLED, false)
-        }
         promoteToForeground()
         if (running.compareAndSet(false, true)) {
             startBridge()
@@ -326,8 +316,11 @@ class LinkForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        activeInstance.compareAndSet(this, null)
         stopBridge()
         unregisterTelemetryReceivers()
+        dockSendExecutor?.shutdownNow()
+        dockSendExecutor = null
         super.onDestroy()
     }
 
@@ -337,8 +330,7 @@ class LinkForegroundService : Service() {
     }
 
     private fun promoteToForeground() {
-        val modeLabel = if (wifiModeEnabled) "Wi-Fi + USB" else "USB Only (Safe)"
-        val notification = buildNotification("$modeLabel · Listening on :${NectAdaProto.CONTROL_PORT}")
+        val notification = buildNotification("USB Tethering Bridge · Listening on :${NectAdaProto.CONTROL_PORT}")
         val fgsTypes = ServicePermissions.foregroundServiceTypes(
             context = this,
             includeMicIfGranted = true,
@@ -361,12 +353,6 @@ class LinkForegroundService : Service() {
         registerTelemetryReceivers()
         val localIp = cachedLocalIp
         acquireLocks()
-        // Security (C-03): ONLY advertise mDNS when Wi-Fi mode is explicitly enabled!
-        if (wifiModeEnabled) {
-            registerMdns()
-        } else {
-            LinkStateRepository.update { it.copy(mdnsActive = false) }
-        }
 
         AudioBridge.resetStats()
         AudioBridge.setSpeakerGain(speakerGain)
@@ -378,17 +364,18 @@ class LinkForegroundService : Service() {
         cachedSpeakerModeLabel = "AAUDIO STANDBY"
         cachedMicChannels = 1
 
-        val initialTarget = latencyMode.targetBufferMs(isUsb = !wifiModeEnabled)
+        val initialTarget = latencyMode.targetBufferMs(isUsb = true)
         val batteryOptIgnored = runCatching {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             pm.isIgnoringBatteryOptimizations(packageName)
         }.getOrDefault(true)
+        val tetherSnapshot = cachedUsbTether
         LinkStateRepository.update {
             it.copy(
                 serviceRunning = true,
                 status = LinkStatus.LISTENING,
                 localIp = localIp,
-                wifiModeEnabled = wifiModeEnabled,
+                usbTetherIp = tetherSnapshot?.ip,
                 encrypted = false,
                 pairingPin = pairingPin,
                 trustedPcCount = trustStore.trustedCount(),
@@ -401,47 +388,15 @@ class LinkForegroundService : Service() {
                 usbVideoDedicated = false,
                 bypassChargingHint = cachedBypassChargingHint,
                 batteryOptIgnored = batteryOptIgnored,
-                statusDetail = if (wifiModeEnabled) {
-                    "Encrypted Wi-Fi + USB listening on $localIp:${NectAdaProto.CONTROL_PORT}"
+                statusDetail = if (tetherSnapshot != null) {
+                    "USB Tether ready (${tetherSnapshot.ip}:${NectAdaProto.CONTROL_PORT})"
                 } else {
-                    "USB-Only Safe Mode (127.0.0.1:${NectAdaProto.CONTROL_PORT})"
+                    "Enable USB Tethering in phone settings to link"
                 }
             )
         }
 
-        if (wifiModeEnabled) {
-            // Split Wi-Fi WMM queues: AC_VO (DSCP EF 0xB8) for 4ms audio/PONG, AC_VI (DSCP AF41 0x88) for video.
-            udpAudioSocket = runCatching {
-                DatagramSocket().apply {
-                    trafficClass = NectAdaProto.DSCP_EF_TOS
-                    sendBufferSize = 128 * 1024
-                }
-            }.onFailure {
-                Log.e(TAG, "Failed to open UDP audio (AC_VO) socket", it)
-            }.getOrNull()
-
-            udpVideoSocket = runCatching {
-                DatagramSocket().apply {
-                    trafficClass = NectAdaProto.DSCP_AF41_TOS
-                    sendBufferSize = 512 * 1024
-                }
-            }.onFailure {
-                Log.e(TAG, "Failed to open UDP video (AC_VI) socket", it)
-            }.getOrNull()
-        }
-
-        controlThread = Thread(::runControlServer, "NectAdaControl").apply { start() }
-        usbThread = Thread(::runUsbMediaServer, "NectAdaUsbMedia").apply {
-            priority = Thread.MAX_PRIORITY - 1
-            start()
-        }
-        usbVideoThread = Thread(::runUsbVideoServer, "NectAdaUsbVideo").apply { start() }
-        if (wifiModeEnabled) {
-            udpThread = Thread(::runUdpMediaReceiver, "NectAdaUdpMedia").apply {
-                priority = Thread.MAX_PRIORITY - 1
-                start()
-            }
-        }
+        syncUsbTetherListeners()
         micThread = Thread(::runMicCaptureLoop, "NectAdaMicTx").apply { start() }
 
         telemetryScheduler = Executors.newSingleThreadScheduledExecutor { r ->
@@ -463,32 +418,18 @@ class LinkForegroundService : Service() {
         telemetryScheduler = null
 
         unregisterTelemetryReceivers()
-        unregisterMdns()
         teardownActiveSession(closeControl = true)
 
-        runCatching { controlServer?.close() }
-        runCatching { usbServer?.close() }
-        runCatching { usbVideoServer?.close() }
-        runCatching { udpRecvSocket?.close() }
-        runCatching { udpAudioSocket?.close() }
-        runCatching { udpVideoSocket?.close() }
-        udpRecvSocket = null
-        udpAudioSocket = null
-        udpVideoSocket = null
-        controlServer = null
-        usbServer = null
-        usbVideoServer = null
+        synchronized(tetherListenerLock) {
+            tetherListeners.closeAllLocked()
+        }
 
         signalMicLoop()
-        listOf(controlThread, usbThread, usbVideoThread, udpThread, micThread).forEach { t ->
-            if (t != null && t !== Thread.currentThread()) {
+        micThread?.let { t ->
+            if (t !== Thread.currentThread()) {
                 runCatching { t.join(350L) }
             }
         }
-        controlThread = null
-        usbThread = null
-        usbVideoThread = null
-        udpThread = null
         micThread = null
 
         releaseLocks()
@@ -499,13 +440,18 @@ class LinkForegroundService : Service() {
                 serviceRunning = false,
                 status = LinkStatus.IDLE,
                 encrypted = false,
-                mdnsActive = false,
                 hostName = null,
+                peerAppVersion = null,
+                versionMismatch = false,
                 speakerEnabled = false,
                 micEnabled = false,
                 cameraEnabled = false,
                 usbVideoDedicated = false,
                 oledBlackout = false,
+                dock = DockUiState(
+                    customMacros = defaultDockMacroButtons(),
+                    customMacrosSynced = false
+                ),
                 speakerModeLabel = cachedSpeakerModeLabel,
                 cameraLabel = "1080P30 · OFF",
                 bufferFillMs = 0f,
@@ -537,8 +483,7 @@ class LinkForegroundService : Service() {
             mediaCipher = null
             activeClientId = null
             pcAddress = null
-            pcUpstreamUdpPort = NectAdaProto.MEDIA_UPSTREAM_PORT
-            pcControlIsLoopback = false
+            pcControlIsUsbTether = false
         }
 
         if (closeControl) {
@@ -549,11 +494,17 @@ class LinkForegroundService : Service() {
             it.copy(
                 encrypted = false,
                 hostName = null,
+                peerAppVersion = null,
+                versionMismatch = false,
                 speakerEnabled = false,
                 micEnabled = false,
                 cameraEnabled = false,
                 usbVideoDedicated = false,
                 oledBlackout = false,
+                dock = DockUiState(
+                    customMacros = defaultDockMacroButtons(),
+                    customMacrosSynced = false
+                ),
                 speakerModeLabel = cachedSpeakerModeLabel,
                 cameraLabel = "1080P30 · OFF"
             )
@@ -572,6 +523,25 @@ class LinkForegroundService : Service() {
     private fun registerTelemetryReceivers() {
         // Initial snapshots before event-driven callbacks take over (0 polling during streaming)
         cachedLocalIp = NetworkInfo.getLocalIpv4Address()
+        cachedUsbTether = NetworkInfo.getUsbTetherInterface()
+
+        if (!tetherReceiverRegistered) {
+            runCatching {
+                val tetherFilter = IntentFilter().apply {
+                    addAction(ACTION_TETHER_STATE_CHANGED)
+                    addAction(ACTION_USB_STATE)
+                }
+                ContextCompat.registerReceiver(
+                    this,
+                    tetherReceiver,
+                    tetherFilter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                tetherReceiverRegistered = true
+            }.onFailure {
+                Log.w(TAG, "Failed to register USB tether BroadcastReceiver", it)
+            }
+        }
 
         if (!batteryReceiverRegistered) {
             runCatching {
@@ -629,6 +599,10 @@ class LinkForegroundService : Service() {
     }
 
     private fun unregisterTelemetryReceivers() {
+        if (tetherReceiverRegistered) {
+            runCatching { unregisterReceiver(tetherReceiver) }
+            tetherReceiverRegistered = false
+        }
         if (batteryReceiverRegistered) {
             runCatching { unregisterReceiver(batteryReceiver) }
             batteryReceiverRegistered = false
@@ -736,24 +710,6 @@ class LinkForegroundService : Service() {
 
     @SuppressLint("WakelockTimeout")
     private fun acquireLocks() {
-        if (wifiModeEnabled) {
-            try {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
-                wifiLock = wm.createWifiLock(mode, "NectAda:LowLatencyWifi").apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "Unable to acquire WifiLock", e)
-            }
-        }
-
         try {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NectAda:StreamingCpu").apply {
@@ -767,97 +723,163 @@ class LinkForegroundService : Service() {
 
     private fun releaseLocks() {
         runCatching {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        }
-        wifiLock = null
-        runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
         wakeLock = null
     }
 
-    private fun registerMdns() {
-        try {
-            val manager = getSystemService(Context.NSD_SERVICE) as NsdManager
-            nsdManager = manager
-            val sanitizedModel = Build.MODEL
-                .replace(Regex("[^A-Za-z0-9-]"), "-")
-                .trim('-')
-                .ifEmpty { "Android" }
-            val serviceName = "NectAda-$sanitizedModel".take(32)
-            val info = NsdServiceInfo().apply {
-                this.serviceName = serviceName
-                this.serviceType = NectAdaProto.MDNS_SERVICE_TYPE
-                this.port = NectAdaProto.CONTROL_PORT
+    /**
+     * Dynamically binds/unbinds USB Tethering TCP listeners strictly to the active USB tether
+     * interface IP (`rndis*`/`ncm*`/`usb*`/`tether*`). `0.0.0.0`, `wlan0`, and `rmnet0` are NEVER bound.
+     */
+    private fun syncUsbTetherListeners() {
+        var needsStatusRefresh = false
+        synchronized(tetherListenerLock) {
+            val tether = NetworkInfo.getUsbTetherInterface()
+            val prevIp = cachedUsbTether?.ip
+            cachedUsbTether = tether
+            val currentIp = tether?.ip
+
+            if (prevIp != currentIp) {
+                LinkStateRepository.update { it.copy(usbTetherIp = currentIp) }
+                needsStatusRefresh = true
             }
-            val listener = object : NsdManager.RegistrationListener {
-                override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                    Log.i(TAG, "mDNS registered: ${serviceInfo.serviceName}")
-                    LinkStateRepository.update { it.copy(mdnsActive = true) }
-                }
 
-                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                    Log.w(TAG, "mDNS registration failed: $errorCode")
-                    LinkStateRepository.update { it.copy(mdnsActive = false) }
+            if (!running.get() || tether == null) {
+                if (tetherListeners.boundIp != null) {
+                    tetherListeners.closeAllLocked()
+                    Log.i(TAG, "USB Tether listeners closed (tether=${currentIp ?: "off"}, running=${running.get()})")
                 }
-
-                override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
-                    LinkStateRepository.update { it.copy(mdnsActive = false) }
-                }
-
-                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                    Log.w(TAG, "mDNS unregistration failed: $errorCode")
-                }
+                return@synchronized
             }
-            nsdListener = listener
-            manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
-        } catch (e: Exception) {
-            Log.w(TAG, "mDNS unavailable", e)
-        }
-    }
 
-    private fun unregisterMdns() {
-        val manager = nsdManager
-        val listener = nsdListener
-        nsdListener = null
-        if (manager != null && listener != null) {
-            runCatching { manager.unregisterService(listener) }
-        }
-        LinkStateRepository.update { it.copy(mdnsActive = false) }
-    }
-
-    private fun runControlServer() {
-        try {
-            // Security (C-03): Bind strictly to 127.0.0.1 in USB-Only mode!
-            val bindHost = if (wifiModeEnabled) "0.0.0.0" else "127.0.0.1"
-            val server = ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress(bindHost, NectAdaProto.CONTROL_PORT))
+            val alreadyBound =
+                tetherListeners.boundIp == currentIp &&
+                tetherListeners.tetherControlServer?.isClosed == false &&
+                tetherListeners.tetherMediaServer?.isClosed == false &&
+                tetherListeners.tetherVideoServer?.isClosed == false
+            if (alreadyBound) {
+                return@synchronized
             }
-            controlServer = server
-            Log.i(TAG, "Control TCP listening on $bindHost:${NectAdaProto.CONTROL_PORT}")
 
-            while (running.get()) {
-                val client = try {
-                    server.accept()
-                } catch (_: IOException) {
-                    if (!running.get()) break
-                    continue
+            // Close any stale sockets (e.g., subnet IP changed or partial bind failed previously)
+            tetherListeners.closeAllLocked()
+
+            try {
+                val ctrlSrv = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(tether.address, NectAdaProto.CONTROL_PORT))
                 }
-                // Security (C-01): NEVER kick an active session before authenticating the incoming client!
-                Thread({ handleControlClient(client) }, "NectAdaControlClient").apply {
+                tetherListeners.tetherControlServer = ctrlSrv
+                tetherListeners.controlAcceptor = Thread(
+                    { acceptLoopControl(ctrlSrv) },
+                    "NectAdaTetherControl"
+                ).apply {
                     isDaemon = true
                     start()
                 }
-            }
-        } catch (e: IOException) {
-            if (running.get()) {
-                Log.e(TAG, "Control server error", e)
-                LinkStateRepository.update {
-                    it.copy(status = LinkStatus.ERROR, statusDetail = "Control port error: ${e.message}")
+
+                val mediaSrv = ServerSocket().apply {
+                    reuseAddress = true
+                    receiveBufferSize = 256 * 1024
+                    bind(InetSocketAddress(tether.address, NectAdaProto.MEDIA_SPEAKER_PORT))
                 }
+                tetherListeners.tetherMediaServer = mediaSrv
+                tetherListeners.mediaAcceptor = Thread(
+                    { acceptLoopUsbMedia(mediaSrv) },
+                    "NectAdaTetherMedia"
+                ).apply {
+                    isDaemon = true
+                    priority = Thread.MAX_PRIORITY - 1
+                    start()
+                }
+
+                val videoSrv = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(tether.address, NectAdaProto.MEDIA_VIDEO_USB_PORT))
+                }
+                tetherListeners.tetherVideoServer = videoSrv
+                tetherListeners.videoAcceptor = Thread(
+                    { acceptLoopUsbVideo(videoSrv) },
+                    "NectAdaTetherVideo"
+                ).apply {
+                    isDaemon = true
+                    start()
+                }
+
+                tetherListeners.boundIp = currentIp
+                Log.i(
+                    TAG,
+                    "USB Tether TCP bound on ${tether.name} (${tether.ip}) " +
+                        "[ctrl=:${NectAdaProto.CONTROL_PORT}, media=:${NectAdaProto.MEDIA_SPEAKER_PORT}, video=:${NectAdaProto.MEDIA_VIDEO_USB_PORT}]"
+                )
+            } catch (e: IOException) {
+                Log.w(TAG, "Failed to bind USB Tether listeners on ${tether.ip}: ${e.message}")
+                tetherListeners.closeAllLocked()
             }
         }
+
+        if (needsStatusRefresh && running.get()) {
+            refreshLinkStatus()
+        }
+    }
+
+    private fun acceptLoopControl(server: ServerSocket) {
+        while (running.get() && !server.isClosed) {
+            val client = try {
+                server.accept()
+            } catch (_: IOException) {
+                if (!running.get() || server.isClosed) break
+                continue
+            }
+            // Security (C-01): NEVER kick an active session before authenticating the incoming client!
+            Thread({ handleControlClient(client) }, "NectAdaControlClient").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun acceptLoopUsbMedia(server: ServerSocket) {
+        while (running.get() && !server.isClosed) {
+            val client = try {
+                server.accept()
+            } catch (_: IOException) {
+                if (!running.get() || server.isClosed) break
+                continue
+            }
+            Thread({ handleUsbMediaClient(client) }, "NectAdaUsbClient").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY - 1
+                start()
+            }
+        }
+    }
+
+    private fun acceptLoopUsbVideo(server: ServerSocket) {
+        while (running.get() && !server.isClosed) {
+            val client = try {
+                server.accept()
+            } catch (_: IOException) {
+                if (!running.get() || server.isClosed) break
+                continue
+            }
+            Thread({ handleUsbVideoClient(client) }, "NectAdaUsbVideoClient").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun isAuthorizedUsbDataPeer(socket: Socket): Boolean {
+        val remote = socket.inetAddress ?: return false
+        val (isTetherSession, expectedPc) = synchronized(sessionLock) {
+            Pair(pcControlIsUsbTether, pcAddress)
+        }
+        if (isTetherSession && expectedPc != null && remote == expectedPc) {
+            return NetworkInfo.isUsbTetherLocalAddress(socket.localAddress)
+        }
+        return false
     }
 
     private fun checkRateLimit(remoteIp: String): Boolean {
@@ -890,6 +912,7 @@ class LinkForegroundService : Service() {
         val remote = socket.inetAddress
         val remoteIp = remote.hostAddress ?: "unknown"
         var installedAsActive = false
+        var installedSessionCipher: NectAdaCrypto.MediaCipher? = null
 
         try {
             socket.tcpNoDelay = true
@@ -897,12 +920,22 @@ class LinkForegroundService : Service() {
             val out = BufferedOutputStream(socket.getOutputStream(), 4096)
             val input = BufferedInputStream(socket.getInputStream(), 4096)
 
-            // Reject non-loopback peers if Wi-Fi mode is disabled (defense-in-depth)
-            if (!wifiModeEnabled && !remote.isLoopbackAddress) {
+            val cachedTether = cachedUsbTether
+            val tether = if (cachedTether != null && socket.localAddress == cachedTether.address) {
+                cachedTether
+            } else {
+                NetworkInfo.getUsbTetherInterface()?.also { cachedUsbTether = it }
+            }
+            val isFromUsbTether = tether != null &&
+                socket.localAddress == tether.address &&
+                tether.containsPeer(remote)
+
+            // Strictly require USB Tethering peer (defense-in-depth)
+            if (!isFromUsbTether) {
                 runCatching {
                     NectAdaProto.writeControlFrame(
                         out,
-                        ControlMessage.AuthError("Wi-Fi mode is disabled on Android (USB-Only mode active).")
+                        ControlMessage.AuthError("Only Local-Only USB Tethering peers are permitted.")
                     )
                 }
                 return
@@ -1033,7 +1066,9 @@ class LinkForegroundService : Service() {
                 rotatePin()
             }
 
-            // Step 4: Send AuthOk (contains server mutual proof + device capabilities)
+            // Step 4: Prepare AES-256-GCM ciphers and install session state BEFORE sending AuthOk
+            // so the PC's immediate :49201 (media) and :49203 (video) TCP dials never race against
+            // a null/stale mediaCipher or an in-progress teardownActiveSession().
             val authOk = ControlMessage.AuthOk(
                 serverProof = NectAdaCrypto.b64Encode(sessionKeys.serverProof()),
                 deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
@@ -1041,11 +1076,10 @@ class LinkForegroundService : Service() {
                 nativeSampleRate = AudioBridge.nativeSampleRate.toLong(),
                 nativeBurstFrames = AudioBridge.nativeBurstFrames.toLong(),
                 speakerUdpPort = NectAdaProto.MEDIA_SPEAKER_PORT,
-                upstreamUdpPort = NectAdaProto.MEDIA_UPSTREAM_PORT
+                upstreamUdpPort = NectAdaProto.MEDIA_UPSTREAM_PORT,
+                appVersion = BuildConfig.VERSION_NAME
             )
-            NectAdaProto.writeControlFrame(out, authOk)
 
-            // Step 5: Switch this socket to AES-256-GCM encrypted framing and install as active session!
             val txCipher = NectAdaCrypto.ControlCipher(
                 key = sessionKeys.ctrlS2cKey,
                 sessionId = sessionKeys.sessionId,
@@ -1058,37 +1092,50 @@ class LinkForegroundService : Service() {
             )
             val newMediaCipher = NectAdaCrypto.MediaCipher.newServer(sessionKeys)
 
-            // If the same client reconnected cleanly, tear down its stale previous session first.
-            if (controlSocket != null) {
+            // Tear down any stale previous session BEFORE exposing the new session to :49201/:49203.
+            if (controlSocket != null || mediaCipher != null) {
                 teardownActiveSession(closeControl = true)
             }
 
-            synchronized(controlWriteLock) {
-                controlSocket = socket
-                controlOut = out
-                ctrlTxCipher = txCipher
-            }
             synchronized(sessionLock) {
                 mediaCipher = newMediaCipher
                 activeClientId = initMsg.clientId
-                pcControlIsLoopback = remote.isLoopbackAddress
-                pcAddress = if (remote.isLoopbackAddress) null else remote
-                pcUpstreamUdpPort = NectAdaProto.MEDIA_UPSTREAM_PORT
+                pcControlIsUsbTether = true
+                pcAddress = remote
+            }
+            installedSessionCipher = newMediaCipher
+
+            // Atomically send plaintext AuthOk and switch this socket to encrypted control framing
+            // under controlWriteLock so publishTelemetry() can never interleave before AuthOk.
+            synchronized(controlWriteLock) {
+                NectAdaProto.writeControlFrame(out, authOk)
+                controlSocket = socket
+                controlOut = out
+                ctrlTxCipher = txCipher
             }
             signalMicLoop()
             installedAsActive = true
 
             // Heartbeat watchdog: if PC stops sending encrypted heartbeats for 6s, disconnect & stop Cam/Mic!
             socket.soTimeout = HEARTBEAT_TIMEOUT_MS
+            val localVersion = normalizeAppVersion(BuildConfig.VERSION_NAME) ?: BuildConfig.VERSION_NAME
+            val peerVersion = normalizeAppVersion(initMsg.appVersion)
+            val hasVersionMismatch = peerVersion != null && peerVersion != localVersion
             LinkStateRepository.update {
                 it.copy(
                     encrypted = true,
                     hostName = initMsg.hostName.take(48),
+                    peerAppVersion = peerVersion,
+                    versionMismatch = hasVersionMismatch,
                     trustedPcCount = trustStore.trustedCount()
                 )
             }
             refreshLinkStatus()
-            Log.i(TAG, "Authenticated AES-256-GCM session established with '${initMsg.hostName}' (mode=$authMode)")
+            Log.i(
+                TAG,
+                "Authenticated AES-256-GCM session established with '${initMsg.hostName}' " +
+                    "(mode=$authMode, phone=v$localVersion, pc=${peerVersion?.let { "v$it" } ?: "legacy"})"
+            )
 
             while (running.get()) {
                 val msg = NectAdaProto.readEncryptedControlFrame(input, rxCipher) ?: break
@@ -1110,6 +1157,12 @@ class LinkForegroundService : Service() {
                     runCatching { socket.close() }
                 }
             } else {
+                if (installedSessionCipher != null) {
+                    val ownsCipher = synchronized(sessionLock) { mediaCipher === installedSessionCipher }
+                    if (ownsCipher) {
+                        teardownActiveSession(closeControl = false)
+                    }
+                }
                 runCatching { socket.close() }
             }
         }
@@ -1118,14 +1171,11 @@ class LinkForegroundService : Service() {
     private fun handleControlMessage(msg: ControlMessage) {
         when (msg) {
             is ControlMessage.Welcome -> {
-                if (msg.upstreamUdpPort in 1..65_535) {
-                    pcUpstreamUdpPort = msg.upstreamUdpPort
-                }
                 LinkStateRepository.update {
                     it.copy(hostName = msg.hostName.take(48))
                 }
                 refreshLinkStatus()
-                Log.i(TAG, "Encrypted Welcome from '${msg.hostName}' (upstream UDP :$pcUpstreamUdpPort)")
+                Log.i(TAG, "Encrypted Welcome from '${msg.hostName}'")
             }
 
             is ControlMessage.ConfigureAudio -> {
@@ -1134,7 +1184,7 @@ class LinkForegroundService : Service() {
                 speakerGain = msg.speakerGain
                 micGain = msg.micGain
 
-                val isUsb = isUsbActive()
+                val isUsb = isUsbActive() || pcControlIsUsbTether
                 val targetMs = latencyMode.targetBufferMs(isUsb)
                 AudioBridge.setSpeakerGain(speakerGain)
                 AudioBridge.setMicGain(micGain)
@@ -1192,7 +1242,7 @@ class LinkForegroundService : Service() {
                     lens = msg.lens,
                     torch = msg.torch,
                     lockAeAf = msg.lockAeAf,
-                    iFrameIntervalSec = if (isUsbActive()) 5 else 2
+                    iFrameIntervalSec = if (isUsbActive() || pcControlIsUsbTether) 5 else 2
                 )
 
                 val hasCamPerm = ServicePermissions.hasCamera(this)
@@ -1245,6 +1295,39 @@ class LinkForegroundService : Service() {
 
             is ControlMessage.SetOledBlackout -> {
                 LinkStateRepository.setOledBlackout(msg.enabled)
+                pushDockModeTelemetryNow()
+            }
+
+            is ControlMessage.DockState -> {
+                LinkStateRepository.update { state ->
+                    state.copy(
+                        dock = state.dock.copy(
+                            speakerEnabled = msg.speakerEnabled,
+                            micEnabled = msg.micEnabled,
+                            cameraEnabled = msg.cameraEnabled,
+                            torchEnabled = msg.torchEnabled,
+                            lens = msg.lens,
+                            mediaSource = msg.mediaSource,
+                            mediaTitle = msg.mediaTitle,
+                            mediaArtist = msg.mediaArtist,
+                            mediaPlaying = msg.mediaPlaying,
+                            clipboardKind = msg.clipboardKind,
+                            clipboardPreview = msg.clipboardPreview
+                        )
+                    )
+                }
+            }
+
+            is ControlMessage.SyncDockMacros -> {
+                val clamped = msg.macros.take(NectAdaProto.MAX_CUSTOM_DOCK_MACROS)
+                LinkStateRepository.update { state ->
+                    state.copy(
+                        dock = state.dock.copy(
+                            customMacros = clamped,
+                            customMacrosSynced = true
+                        )
+                    )
+                }
             }
 
             is ControlMessage.LatencyImpulse -> {
@@ -1260,37 +1343,6 @@ class LinkForegroundService : Service() {
         }
     }
 
-    private fun runUsbMediaServer() {
-        try {
-            // Security (C-03): USB Media TCP ALWAYS binds strictly to 127.0.0.1 (never 0.0.0.0)!
-            val server = ServerSocket().apply {
-                reuseAddress = true
-                receiveBufferSize = 256 * 1024
-                bind(InetSocketAddress("127.0.0.1", NectAdaProto.MEDIA_SPEAKER_PORT))
-            }
-            usbServer = server
-            Log.i(TAG, "USB Media TCP listening on 127.0.0.1:${NectAdaProto.MEDIA_SPEAKER_PORT}")
-
-            while (running.get()) {
-                val client = try {
-                    server.accept()
-                } catch (_: IOException) {
-                    if (!running.get()) break
-                    continue
-                }
-                Thread({ handleUsbMediaClient(client) }, "NectAdaUsbClient").apply {
-                    isDaemon = true
-                    priority = Thread.MAX_PRIORITY - 1
-                    start()
-                }
-            }
-        } catch (e: IOException) {
-            if (running.get()) {
-                Log.e(TAG, "USB media server error", e)
-            }
-        }
-    }
-
     private fun handleUsbMediaClient(socket: Socket) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val packetBuf = ByteArray(8192)
@@ -1300,9 +1352,9 @@ class LinkForegroundService : Service() {
         val pongBuf = ByteArray(NectAdaProto.MEDIA_HEADER_LEN + NectAdaCrypto.GCM_TAG_LEN)
         var installed = false
         try {
-            // Require an active authenticated loopback control session!
+            // Require an active authenticated loopback or USB tether control session!
             val cipher = mediaCipher
-            if (cipher == null || !pcControlIsLoopback || !socket.inetAddress.isLoopbackAddress) {
+            if (cipher == null || !isAuthorizedUsbDataPeer(socket)) {
                 return
             }
 
@@ -1323,9 +1375,13 @@ class LinkForegroundService : Service() {
             if (firstPlainLen < 0) return
 
             synchronized(usbLock) {
-                if (usbSocket != null) {
-                    // Reject duplicate/hijack connection while active USB stream is alive
+                if (mediaCipher !== cipher) {
                     return
+                }
+                if (usbSocket != null && usbSocket !== socket) {
+                    Log.i(TAG, "Replacing stale USB media socket (:49201) with newly authenticated stream")
+                    runCatching { usbOut?.close() }
+                    runCatching { usbSocket?.close() }
                 }
                 usbSocket = socket
                 usbOut = out
@@ -1384,46 +1440,15 @@ class LinkForegroundService : Service() {
                     }
                 }
                 if (clearedActive && running.get()) {
-                    val wifiTargetMs = latencyMode.targetBufferMs(isUsb = false)
-                    AudioBridge.setTargetBufferMs(wifiTargetMs)
-                    LinkStateRepository.update { it.copy(targetBufferMs = wifiTargetMs) }
+                    val fallbackTargetMs = latencyMode.targetBufferMs(
+                        isUsb = pcControlIsUsbTether
+                    )
+                    AudioBridge.setTargetBufferMs(fallbackTargetMs)
+                    LinkStateRepository.update { it.copy(targetBufferMs = fallbackTargetMs) }
                     refreshLinkStatus()
                 }
             } else {
                 runCatching { socket.close() }
-            }
-        }
-    }
-
-    /**
-     * Dedicated USB whole-frame video TCP server (`127.0.0.1:49203`, 4-byte LE length prefix).
-     * Isolates 1080p keyframes from 4 ms Speaker/Mic/PONG audio on `:49201` with zero lock contention.
-     */
-    private fun runUsbVideoServer() {
-        try {
-            // Security (C-03): USB Video TCP ALWAYS binds strictly to 127.0.0.1 (never 0.0.0.0)!
-            val server = ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress("127.0.0.1", NectAdaProto.MEDIA_VIDEO_USB_PORT))
-            }
-            usbVideoServer = server
-            Log.i(TAG, "USB Video TCP listening on 127.0.0.1:${NectAdaProto.MEDIA_VIDEO_USB_PORT}")
-
-            while (running.get()) {
-                val client = try {
-                    server.accept()
-                } catch (_: IOException) {
-                    if (!running.get()) break
-                    continue
-                }
-                Thread({ handleUsbVideoClient(client) }, "NectAdaUsbVideoClient").apply {
-                    isDaemon = true
-                    start()
-                }
-            }
-        } catch (e: IOException) {
-            if (running.get()) {
-                Log.e(TAG, "USB video server error", e)
             }
         }
     }
@@ -1435,9 +1460,9 @@ class LinkForegroundService : Service() {
         val rxHeader = NectAdaCrypto.MutableMediaHeader()
         var installed = false
         try {
-            // Require an active authenticated loopback control session!
+            // Require an active authenticated loopback or USB tether control session!
             val cipher = mediaCipher
-            if (cipher == null || !pcControlIsLoopback || !socket.inetAddress.isLoopbackAddress) {
+            if (cipher == null || !isAuthorizedUsbDataPeer(socket)) {
                 return
             }
 
@@ -1458,9 +1483,13 @@ class LinkForegroundService : Service() {
             if (firstPlainLen < 0) return
 
             synchronized(usbVideoLock) {
-                if (usbVideoSocket != null) {
-                    // Reject duplicate/hijack connection while active USB video pipe is alive
+                if (mediaCipher !== cipher) {
                     return
+                }
+                if (usbVideoSocket != null && usbVideoSocket !== socket) {
+                    Log.i(TAG, "Replacing stale USB video socket (:49203) with newly authenticated pipe")
+                    runCatching { usbVideoOut?.close() }
+                    runCatching { usbVideoSocket?.close() }
                 }
                 usbVideoSocket = socket
                 usbVideoOut = out
@@ -1509,66 +1538,13 @@ class LinkForegroundService : Service() {
         }
     }
 
-    private fun runUdpMediaReceiver() {
-        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val buf = ByteArray(2048)
-        val rxPlainBuf = ByteArray(2048)
-        val rxHeader = NectAdaCrypto.MutableMediaHeader()
-        val pongBuf = ByteArray(NectAdaProto.MEDIA_HEADER_LEN + NectAdaCrypto.GCM_TAG_LEN)
-        val packet = DatagramPacket(buf, buf.size)
-        try {
-            val socket = DatagramSocket(null).apply {
-                reuseAddress = true
-                trafficClass = NectAdaProto.DSCP_EF_TOS
-                receiveBufferSize = 256 * 1024
-                bind(InetSocketAddress("0.0.0.0", NectAdaProto.MEDIA_SPEAKER_PORT))
-            }
-            udpRecvSocket = socket
-            Log.i(TAG, "Wi-Fi Media UDP listening on :${NectAdaProto.MEDIA_SPEAKER_PORT} (AEAD-authenticated)")
-
-            while (running.get()) {
-                packet.length = buf.size
-                try {
-                    socket.receive(packet)
-                } catch (_: IOException) {
-                    if (!running.get()) break
-                    continue
-                }
-
-                // Security (C-04): NEVER overwrite pcAddress from UDP!
-                // Require an active authenticated Wi-Fi session, matching peer IP, and valid AES-256-GCM tag!
-                if (isUsbActive()) continue
-                val cipher = mediaCipher ?: continue
-                val expectedPc = pcAddress ?: continue
-                val addr = packet.address ?: continue
-                if (addr != expectedPc) continue
-                if (packet.length < NectAdaProto.MEDIA_HEADER_LEN + NectAdaCrypto.GCM_TAG_LEN) continue
-
-                val plainLen = cipher.openInto(buf, packet.length, rxPlainBuf, 0, rxHeader)
-                if (plainLen < 0) continue
-                handleAuthenticatedMediaPacket(
-                    header = rxHeader,
-                    payload = rxPlainBuf,
-                    payloadLen = plainLen,
-                    pongBuf = pongBuf,
-                    fromUsb = false,
-                    senderAddr = addr
-                )
-            }
-        } catch (e: IOException) {
-            if (running.get()) {
-                Log.e(TAG, "UDP receiver error", e)
-            }
-        }
-    }
-
     private fun handleAuthenticatedMediaPacket(
         header: NectAdaCrypto.MutableMediaHeader,
         payload: ByteArray,
         payloadLen: Int,
         pongBuf: ByteArray,
-        fromUsb: Boolean,
-        senderAddr: InetAddress?
+        @Suppress("UNUSED_PARAMETER") fromUsb: Boolean,
+        @Suppress("UNUSED_PARAMETER") senderAddr: InetAddress?
     ) {
         when (header.streamId) {
             NectAdaProto.StreamId.SPEAKER_PCM -> {
@@ -1593,14 +1569,7 @@ class LinkForegroundService : Service() {
                     timestampUs = header.timestampUs
                 )
                 val pongLen = cipher.sealInto(pongHeader, EMPTY_BYTES, 0, 0, pongBuf, 0)
-                if (fromUsb) {
-                    sendUsbMediaPacket(pongBuf, pongLen)
-                } else {
-                    val target = senderAddr ?: pcAddress
-                    if (target != null) {
-                        sendUdpAudioPacket(pongBuf, pongLen, target, pcUpstreamUdpPort)
-                    }
-                }
+                sendUsbMediaPacket(pongBuf, pongLen)
             }
 
             else -> Unit
@@ -1706,15 +1675,11 @@ class LinkForegroundService : Service() {
             }
         }
 
-        val usb = isUsbActive()
-        val maxChunk = if (usb) {
-            if (length <= NectAdaProto.MAX_TCP_SINGLE_VIDEO_PAYLOAD) {
-                NectAdaProto.MAX_TCP_SINGLE_VIDEO_PAYLOAD
-            } else {
-                NectAdaProto.MAX_TCP_SPLIT_VIDEO_PAYLOAD
-            }
+        if (!isUsbActive()) return
+        val maxChunk = if (length <= NectAdaProto.MAX_TCP_SINGLE_VIDEO_PAYLOAD) {
+            NectAdaProto.MAX_TCP_SINGLE_VIDEO_PAYLOAD
         } else {
-            NectAdaProto.MAX_UDP_VIDEO_PAYLOAD
+            NectAdaProto.MAX_TCP_SPLIT_VIDEO_PAYLOAD
         }
 
         val requiredFragLen =
@@ -1727,38 +1692,19 @@ class LinkForegroundService : Service() {
             videoSealBuf = ByteArray(requiredSealLen)
         }
 
-        val emitted = if (usb) {
-            NectAdaProto.forEachVideoFragment(
-                frameId = fid,
-                seqCounter = videoSeq,
-                timestampUs = timestampUs,
-                isKeyframe = isKeyframe,
-                isHevc = isHevc,
-                annexB = annexB,
-                annexBLen = length,
-                maxChunk = maxChunk,
-                scratchBuf = videoFragBuf
-            ) { fragBuf, fragLen ->
-                val sealedLen = cipher.sealRawInto(fragBuf, fragLen, videoSealBuf, 0)
-                sendUsbMediaPacket(videoSealBuf, sealedLen)
-            }
-        } else {
-            val target = pcAddress ?: return
-            val port = pcUpstreamUdpPort
-            NectAdaProto.forEachVideoFragment(
-                frameId = fid,
-                seqCounter = videoSeq,
-                timestampUs = timestampUs,
-                isKeyframe = isKeyframe,
-                isHevc = isHevc,
-                annexB = annexB,
-                annexBLen = length,
-                maxChunk = maxChunk,
-                scratchBuf = videoFragBuf
-            ) { fragBuf, fragLen ->
-                val sealedLen = cipher.sealRawInto(fragBuf, fragLen, videoSealBuf, 0)
-                sendUdpVideoPacket(videoSealBuf, sealedLen, target, port)
-            }
+        val emitted = NectAdaProto.forEachVideoFragment(
+            frameId = fid,
+            seqCounter = videoSeq,
+            timestampUs = timestampUs,
+            isKeyframe = isKeyframe,
+            isHevc = isHevc,
+            annexB = annexB,
+            annexBLen = length,
+            maxChunk = maxChunk,
+            scratchBuf = videoFragBuf
+        ) { fragBuf, fragLen ->
+            val sealedLen = cipher.sealRawInto(fragBuf, fragLen, videoSealBuf, 0)
+            sendUsbMediaPacket(videoSealBuf, sealedLen)
         }
         if (emitted == 0) {
             Log.w(TAG, "Dropped oversized video frame ($length B, maxChunk=$maxChunk)")
@@ -1795,9 +1741,6 @@ class LinkForegroundService : Service() {
     private fun sendUpstreamAudioPacket(sealedPacket: ByteArray, length: Int = sealedPacket.size) {
         if (isUsbActive()) {
             sendUsbMediaPacket(sealedPacket, length)
-        } else {
-            val target = pcAddress ?: return
-            sendUdpAudioPacket(sealedPacket, length, target, pcUpstreamUdpPort)
         }
     }
 
@@ -1811,49 +1754,11 @@ class LinkForegroundService : Service() {
                 out.write(usbTxFrameBuf, 0, 2 + length)
                 out.flush()
             } catch (e: IOException) {
-                Log.w(TAG, "USB media send failed", e)
-            }
-        }
-    }
-
-    private fun sendUdpAudioPacket(
-        packet: ByteArray,
-        length: Int,
-        address: InetAddress,
-        port: Int
-    ) {
-        val sock = udpAudioSocket ?: return
-        synchronized(udpAudioLock) {
-            try {
-                udpAudioTxPacket.setData(packet, 0, length)
-                udpAudioTxPacket.address = address
-                udpAudioTxPacket.port = port
-                sock.send(udpAudioTxPacket)
-            } catch (e: IOException) {
-                if (running.get()) {
-                    Log.w(TAG, "UDP audio send failed: ${e.message}")
-                }
-            }
-        }
-    }
-
-    private fun sendUdpVideoPacket(
-        packet: ByteArray,
-        length: Int,
-        address: InetAddress,
-        port: Int
-    ) {
-        val sock = udpVideoSocket ?: return
-        synchronized(udpVideoLock) {
-            try {
-                udpVideoTxPacket.setData(packet, 0, length)
-                udpVideoTxPacket.address = address
-                udpVideoTxPacket.port = port
-                sock.send(udpVideoTxPacket)
-            } catch (e: IOException) {
-                if (running.get()) {
-                    Log.w(TAG, "UDP video send failed: ${e.message}")
-                }
+                Log.w(TAG, "USB media send failed; closing dead media socket", e)
+                runCatching { usbOut?.close() }
+                runCatching { usbSocket?.close() }
+                usbOut = null
+                usbSocket = null
             }
         }
     }
@@ -1865,13 +1770,17 @@ class LinkForegroundService : Service() {
             try {
                 NectAdaProto.writeEncryptedControlFrame(out, cipher, msg)
             } catch (e: IOException) {
-                Log.w(TAG, "Encrypted control send failed: ${e.message}")
+                Log.w(TAG, "Encrypted control send failed; closing dead control socket: ${e.message}")
+                runCatching { controlSocket?.close() }
             }
         }
     }
 
     private fun publishTelemetry() {
         if (!running.get()) return
+        // Lightweight USB tether listener sync every 500ms catches OEMs (e.g. Infinix XOS)
+        // that suppress TETHER_STATE_CHANGED broadcasts.
+        syncUsbTetherListeners()
 
         val batteryPct = cachedBatteryPct
         val tempC = cachedTempC
@@ -1886,6 +1795,7 @@ class LinkForegroundService : Service() {
         LinkStateRepository.update {
             it.copy(
                 localIp = localIp,
+                usbTetherIp = cachedUsbTether?.ip,
                 bufferFillMs = fillMs,
                 underruns = underruns,
                 overruns = overruns,
@@ -1915,25 +1825,23 @@ class LinkForegroundService : Service() {
     private fun isUsbActive(): Boolean = usbOut != null
 
     private fun refreshLinkStatus() {
-        val usb = isUsbActive()
         val hasAuthControl = synchronized(controlWriteLock) { controlOut != null && ctrlTxCipher != null }
         val status = when {
             !running.get() -> LinkStatus.IDLE
-            hasAuthControl && (usb || pcControlIsLoopback) -> LinkStatus.USB_LINK
-            hasAuthControl && !pcControlIsLoopback -> LinkStatus.WIFI_LINK
+            hasAuthControl -> LinkStatus.USB_TETHER_LINK
             else -> LinkStatus.LISTENING
         }
+        val tether = cachedUsbTether
         val detail = when (status) {
-            LinkStatus.USB_LINK -> if (usbVideoOut != null) {
-                "AES-256-GCM · USB dual-pipe active"
+            LinkStatus.USB_TETHER_LINK -> if (usbVideoOut != null) {
+                "AES-256-GCM · USB Tether dual-pipe active"
             } else {
-                "AES-256-GCM · USB adb forward active"
+                "AES-256-GCM · USB Tether active"
             }
-            LinkStatus.WIFI_LINK -> "AES-256-GCM · Wi-Fi → ${pcAddress?.hostAddress ?: "PC"}:$pcUpstreamUdpPort"
-            LinkStatus.LISTENING -> if (wifiModeEnabled) {
-                "Wi-Fi + USB listening on $cachedLocalIp:${NectAdaProto.CONTROL_PORT}"
+            LinkStatus.LISTENING -> if (tether != null) {
+                "USB Tether ready (${tether.ip}:${NectAdaProto.CONTROL_PORT})"
             } else {
-                "USB-Only Safe Mode (127.0.0.1:${NectAdaProto.CONTROL_PORT})"
+                "Enable USB Tethering in phone settings to link"
             }
             LinkStatus.ERROR -> "Link error"
             LinkStatus.IDLE -> "Idle"
@@ -2014,7 +1922,75 @@ class LinkForegroundService : Service() {
         runCatching { nm.notify(NOTIFICATION_ID, buildNotification(text)) }
     }
 
+    private fun enqueueDockActionInternal(action: DockAction) {
+        dockSendExecutor?.execute {
+            if (controlOut != null && ctrlTxCipher != null) {
+                sendEncryptedControlMessage(ControlMessage.DockActionMessage(action))
+            }
+        }
+    }
+
+    private fun enqueueRunStratagemInternal(sequence: List<StratagemDir>, useArrows: Boolean) {
+        if (sequence.isEmpty() || sequence.size > 12) return
+        dockSendExecutor?.execute {
+            if (controlOut != null && ctrlTxCipher != null) {
+                sendEncryptedControlMessage(ControlMessage.RunStratagem(sequence, useArrows))
+            }
+        }
+    }
+
+    private fun enqueueRunCustomMacroInternal(id: String) {
+        val trimmed = id.trim()
+        if (trimmed.isEmpty()) return
+        dockSendExecutor?.execute {
+            if (controlOut != null && ctrlTxCipher != null) {
+                sendEncryptedControlMessage(ControlMessage.RunCustomMacro(trimmed))
+            }
+        }
+    }
+
+    private fun pushDockModeTelemetryNow() {
+        dockSendExecutor?.execute {
+            if (controlOut != null && ctrlTxCipher != null) {
+                val snap = LinkStateRepository.state.value
+                sendEncryptedControlMessage(
+                    ControlMessage.PhoneTelemetry(
+                        bufferFillMs = snap.bufferFillMs,
+                        underruns = snap.underruns,
+                        overruns = snap.overruns,
+                        batteryPct = snap.batteryPct,
+                        tempC = snap.tempC,
+                        oledBlackout = snap.oledBlackout
+                    )
+                )
+            }
+        }
+    }
+
     companion object {
+        private val activeInstance = AtomicReference<LinkForegroundService?>(null)
+
+        fun sendDockAction(action: DockAction) {
+            activeInstance.get()?.enqueueDockActionInternal(action)
+        }
+
+        fun sendRunStratagem(sequence: List<StratagemDir>, useArrows: Boolean) {
+            activeInstance.get()?.enqueueRunStratagemInternal(sequence, useArrows)
+        }
+
+        fun sendRunCustomMacro(id: String) {
+            activeInstance.get()?.enqueueRunCustomMacroInternal(id)
+        }
+
+        fun notifyDockModeChanged() {
+            activeInstance.get()?.pushDockModeTelemetryNow()
+        }
+
+        private fun normalizeAppVersion(raw: String?): String? {
+            val cleaned = raw?.trim()?.trimStart('v', 'V')?.trim()
+            return cleaned?.takeIf { it.isNotEmpty() }
+        }
+
         private const val TAG = "LinkForegroundService"
         private val EMPTY_BYTES = ByteArray(0)
         const val CHANNEL_ID = "nectada_link_channel"
@@ -2027,10 +2003,10 @@ class LinkForegroundService : Service() {
         const val ACTION_START = "com.nectada.action.START"
         const val ACTION_STOP = "com.nectada.action.STOP"
         const val ACTION_TOGGLE_BLACKOUT = "com.nectada.action.TOGGLE_BLACKOUT"
-        const val ACTION_SET_WIFI_MODE = "com.nectada.action.SET_WIFI_MODE"
         const val ACTION_ROTATE_PIN = "com.nectada.action.ROTATE_PIN"
         const val ACTION_UNPAIR_ALL = "com.nectada.action.UNPAIR_ALL"
-        const val EXTRA_WIFI_ENABLED = "extra_wifi_enabled"
+        private const val ACTION_TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
+        private const val ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE"
 
         fun ensureNotificationChannel(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

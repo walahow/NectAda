@@ -1,34 +1,41 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle } from 'lucide-react';
 import { AudioPanel } from './components/AudioPanel';
 import { CameraPanel } from './components/CameraPanel';
 import { LinkPanel } from './components/LinkPanel';
+import { MacroEditorModal } from './components/MacroEditorModal';
 import { TelemetryStrip } from './components/TelemetryStrip';
 import { TopNavbar } from './components/TopNavbar';
 import { InteractiveGridBackground } from './components/ui/InteractiveGridBackground';
 import {
   clearTrustedDevices,
-  connectUsb,
-  connectWifi,
+  connectUsbTether,
   disconnect,
   discoverDevices,
   getAppSettings,
   getLatestPreviewFrameRaw,
   getLaunchOnStartup,
-  getLocalPairingUri,
   getTelemetry,
+  getUsbTetherStatus,
   hideToTray,
+  installTetherGuard,
   isTauriRuntime,
   listPlaybackDevices,
   listTrustedDevices,
   listVbcableSinks,
   runMicTest,
+  setAutoConnectUsbTether,
   setCameraConfig,
   setLaunchOnStartup,
   setMicConfig,
   setOledBlackout,
   setRunInBackground,
   setSpeakerConfig,
+  setTetherGuardPaused,
+  subscribeSettingsChanged,
   subscribeTelemetry,
+  subscribeUsbTetherStatus,
+  uninstallTetherGuard,
 } from './lib/tauriApi';
 import type {
   AppSettings,
@@ -40,6 +47,7 @@ import type {
   SystemSettingsState,
   TelemetrySnapshot,
   TrustedDeviceInfo,
+  UsbTetherStatus,
 } from './types/nectada';
 
 const GAIN_IPC_THROTTLE_MS = 50;
@@ -79,6 +87,16 @@ const INITIAL_TELEMETRY: TelemetrySnapshot = {
   sample_rate: 48_000,
   bit_depth: 24,
   mic_test_state: 'idle',
+  usb_tether_local_only: null,
+  app_version: typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0',
+  peer_app_version: null,
+  version_mismatch: false,
+};
+
+const INITIAL_USB_TETHER_STATUS: UsbTetherStatus = {
+  guard_installed: false,
+  guard_paused: false,
+  adapters: [],
 };
 
 const SETTINGS_STORAGE_KEY = 'nectada.settings.v1';
@@ -88,6 +106,7 @@ interface SavedSettings {
   mic: MicConfigState;
   camera: CameraConfigState;
   runInBackground: boolean;
+  autoConnectUsbTether: boolean;
 }
 
 const DEFAULT_SPEAKER: SpeakerConfigState = {
@@ -121,6 +140,7 @@ function defaultSavedSettings(): SavedSettings {
     mic: DEFAULT_MIC,
     camera: DEFAULT_CAMERA,
     runInBackground: true,
+    autoConnectUsbTether: true,
   };
 }
 
@@ -149,6 +169,7 @@ function fromAppSettings(raw: AppSettings): SavedSettings {
       lockAeAf: raw.camera.lock_ae_af,
     },
     runInBackground: raw.run_in_background,
+    autoConnectUsbTether: raw.auto_connect_usb_tether,
   };
 }
 
@@ -164,6 +185,7 @@ function loadSavedSettings(): SavedSettings {
       mic: { ...DEFAULT_MIC, ...(parsed.mic ?? {}) },
       camera: { ...DEFAULT_CAMERA, ...(parsed.camera ?? {}) },
       runInBackground: parsed.runInBackground ?? true,
+      autoConnectUsbTether: parsed.autoConnectUsbTether ?? true,
     };
   } catch {
     return defaultSavedSettings();
@@ -188,15 +210,22 @@ export function App() {
   const [vbcableSinks, setVbcableSinks] = useState<AudioDeviceInfo[]>([]);
   const [devices, setDevices] = useState<DiscoveredDevice[]>([]);
   const [trustedDevices, setTrustedDevices] = useState<TrustedDeviceInfo[]>([]);
+  const [usbTetherStatus, setUsbTetherStatus] = useState<UsbTetherStatus>(
+    INITIAL_USB_TETHER_STATUS
+  );
   const [scanning, setScanning] = useState(false);
-  const [pairingUri, setPairingUri] = useState('nectada://127.0.0.1:49200');
   const [ipcError, setIpcError] = useState<string | null>(null);
+  const [macroEditorOpen, setMacroEditorOpen] = useState(false);
+  const [versionMismatchDismissed, setVersionMismatchDismissed] = useState(false);
 
   const [speaker, setSpeaker] = useState<SpeakerConfigState>(initialSaved.speaker);
   const [mic, setMic] = useState<MicConfigState>(initialSaved.mic);
   const [camera, setCamera] = useState<CameraConfigState>(initialSaved.camera);
   const [runInBackground, setRunInBackgroundState] = useState<boolean>(
     initialSaved.runInBackground
+  );
+  const [autoConnectUsbTether, setAutoConnectUsbTetherState] = useState<boolean>(
+    initialSaved.autoConnectUsbTether
   );
   const [launchOnStartup, setLaunchOnStartupState] = useState<boolean>(false);
   const [windowActive, setWindowActive] = useState<boolean>(
@@ -206,6 +235,7 @@ export function App() {
   const speakerRef = useRef<SpeakerConfigState>(speaker);
   const micRef = useRef<MicConfigState>(mic);
   const launchOnStartupRef = useRef<boolean>(launchOnStartup);
+  const autoConnectUsbTetherRef = useRef<boolean>(autoConnectUsbTether);
   const speakerThrottleRef = useRef<ThrottleSlot<SpeakerConfigState>>({
     lastSentAt: 0,
     timerId: null,
@@ -217,6 +247,15 @@ export function App() {
     pending: null,
   });
   const isFirstPersistRef = useRef(true);
+  const prevConnectedRef = useRef(false);
+
+  // Reset version mismatch dismissal whenever the device disconnects or reconnects.
+  useEffect(() => {
+    if (!telemetry.connected || (telemetry.connected && !prevConnectedRef.current)) {
+      setVersionMismatchDismissed(false);
+    }
+    prevConnectedRef.current = telemetry.connected;
+  }, [telemetry.connected, telemetry.device_id, telemetry.peer_app_version]);
 
   useEffect(() => {
     speakerRef.current = speaker;
@@ -229,6 +268,10 @@ export function App() {
   useEffect(() => {
     launchOnStartupRef.current = launchOnStartup;
   }, [launchOnStartup]);
+
+  useEffect(() => {
+    autoConnectUsbTetherRef.current = autoConnectUsbTether;
+  }, [autoConnectUsbTether]);
 
   // Pause CSS animations whenever the window loses focus or is hidden (0% idle GPU work in games).
   useEffect(() => {
@@ -263,24 +306,26 @@ export function App() {
       return;
     }
     const timer = window.setTimeout(() => {
-      persistSettings({ speaker, mic, camera, runInBackground });
+      persistSettings({ speaker, mic, camera, runInBackground, autoConnectUsbTether });
     }, SETTINGS_PERSIST_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [isMockBrowser, speaker, mic, camera, runInBackground]);
+  }, [isMockBrowser, speaker, mic, camera, runInBackground, autoConnectUsbTether]);
 
   const refreshDevices = useCallback(async () => {
     setScanning(true);
     try {
-      const [found, playback, sinks, trusted] = await Promise.all([
+      const [found, playback, sinks, trusted, tetherStatus] = await Promise.all([
         discoverDevices(),
         listPlaybackDevices(),
         listVbcableSinks(),
         listTrustedDevices(),
+        getUsbTetherStatus(),
       ]);
       setDevices(found);
       setPlaybackDevices(playback);
       setVbcableSinks(sinks);
       setTrustedDevices(trusted);
+      setUsbTetherStatus(tetherStatus);
       setMic((prev) => {
         if (sinks.length === 0) return prev;
         const stillValid = prev.sinkDeviceId && sinks.some((s) => s.id === prev.sinkDeviceId);
@@ -294,13 +339,44 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenTelemetry: (() => void) | undefined;
+    let unlistenUsbTether: (() => void) | undefined;
+    let unlistenSettings: (() => void) | undefined;
     let mounted = true;
 
     subscribeTelemetry((snap) => {
       if (mounted) setTelemetry(snap);
     }).then((fn) => {
-      if (mounted) unlisten = fn;
+      if (mounted) unlistenTelemetry = fn;
+      else fn();
+    });
+
+    subscribeSettingsChanged((raw) => {
+      if (!mounted) return;
+      const hydrated = fromAppSettings(raw);
+      speakerRef.current = hydrated.speaker;
+      micRef.current = hydrated.mic;
+      autoConnectUsbTetherRef.current = hydrated.autoConnectUsbTether;
+      setSpeaker(hydrated.speaker);
+      setMic(hydrated.mic);
+      setCamera(hydrated.camera);
+      setRunInBackgroundState(hydrated.runInBackground);
+      setAutoConnectUsbTetherState(hydrated.autoConnectUsbTether);
+    }).then((fn) => {
+      if (mounted) unlistenSettings = fn;
+      else fn();
+    });
+
+    subscribeUsbTetherStatus((status) => {
+      if (!mounted) return;
+      setUsbTetherStatus(status);
+      void discoverDevices()
+        .then((found) => {
+          if (mounted) setDevices(found);
+        })
+        .catch(() => {});
+    }).then((fn) => {
+      if (mounted) unlistenUsbTether = fn;
       else fn();
     });
 
@@ -313,10 +389,12 @@ export function App() {
           const hydrated = fromAppSettings(raw);
           speakerRef.current = hydrated.speaker;
           micRef.current = hydrated.mic;
+          autoConnectUsbTetherRef.current = hydrated.autoConnectUsbTether;
           setSpeaker(hydrated.speaker);
           setMic(hydrated.mic);
           setCamera(hydrated.camera);
           setRunInBackgroundState(hydrated.runInBackground);
+          setAutoConnectUsbTetherState(hydrated.autoConnectUsbTether);
         })
         .catch(() => {});
     } else {
@@ -329,7 +407,14 @@ export function App() {
       });
       void setCameraConfig(initialSaved.camera).catch(() => {});
       void setRunInBackground(initialSaved.runInBackground).catch(() => {});
+      void setAutoConnectUsbTether(initialSaved.autoConnectUsbTether).catch(() => {});
     }
+
+    getUsbTetherStatus()
+      .then((status) => {
+        if (mounted) setUsbTetherStatus(status);
+      })
+      .catch(() => {});
 
     getTelemetry()
       .then((snap) => {
@@ -362,15 +447,12 @@ export function App() {
         if (mounted) setLaunchOnStartupState(enabled);
       })
       .catch(() => {});
-    getLocalPairingUri()
-      .then((uri) => {
-        if (mounted) setPairingUri(uri);
-      })
-      .catch(() => {});
 
     return () => {
       mounted = false;
-      unlisten?.();
+      unlistenTelemetry?.();
+      unlistenUsbTether?.();
+      unlistenSettings?.();
     };
   }, [initialSaved, refreshDevices]);
 
@@ -484,22 +566,73 @@ export function App() {
     }
   }, []);
 
-  const handleConnectUsb = useCallback(async (serial: string | null, pairingPin: string | null) => {
-    setIpcError(null);
-    await connectUsb(serial, pairingPin);
-    setTelemetry(await getTelemetry());
-    setTrustedDevices(await listTrustedDevices());
-  }, []);
-
-  const handleConnectWifi = useCallback(
-    async (host: string, port: number, pairingPin: string | null) => {
+  const handleConnectUsbTether = useCallback(
+    async (
+      host: string,
+      port: number,
+      localBindIp: string | null,
+      pairingPin: string | null
+    ) => {
       setIpcError(null);
-      await connectWifi(host, port, pairingPin);
+      await connectUsbTether(host, port, localBindIp, pairingPin);
       setTelemetry(await getTelemetry());
       setTrustedDevices(await listTrustedDevices());
     },
     []
   );
+
+  const handleInstallTetherGuard = useCallback(async () => {
+    setIpcError(null);
+    try {
+      const status = await installTetherGuard();
+      setUsbTetherStatus(status);
+      const [found, snap] = await Promise.all([discoverDevices(), getTelemetry()]);
+      setDevices(found);
+      setTelemetry(snap);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setIpcError(msg);
+      throw err;
+    }
+  }, []);
+
+  const handleUninstallTetherGuard = useCallback(async () => {
+    setIpcError(null);
+    try {
+      const status = await uninstallTetherGuard();
+      setUsbTetherStatus(status);
+      const [found, snap] = await Promise.all([discoverDevices(), getTelemetry()]);
+      setDevices(found);
+      setTelemetry(snap);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setIpcError(msg);
+      throw err;
+    }
+  }, []);
+
+  const handleToggleAutoConnectUsbTether = useCallback(async (enabled: boolean) => {
+    const prev = autoConnectUsbTetherRef.current;
+    autoConnectUsbTetherRef.current = enabled;
+    setAutoConnectUsbTetherState(enabled);
+    setIpcError(null);
+    try {
+      await setAutoConnectUsbTether(enabled);
+    } catch (err) {
+      autoConnectUsbTetherRef.current = prev;
+      setAutoConnectUsbTetherState(prev);
+      setIpcError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleToggleTetherGuardPaused = useCallback(async (paused: boolean) => {
+    setIpcError(null);
+    const status = await setTetherGuardPaused(paused);
+    setUsbTetherStatus(status);
+    const [found, snap] = await Promise.all([discoverDevices(), getTelemetry()]);
+    setDevices(found);
+    setTelemetry(snap);
+  }, []);
 
   const handleClearTrusted = useCallback(async () => {
     setIpcError(null);
@@ -535,14 +668,6 @@ export function App() {
     setIpcError(null);
     try {
       await runMicTest();
-    } catch (err) {
-      setIpcError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
-  const handleOpenQr = useCallback(async () => {
-    try {
-      setPairingUri(await getLocalPairingUri());
     } catch (err) {
       setIpcError(err instanceof Error ? err.message : String(err));
     }
@@ -603,12 +728,41 @@ export function App() {
           telemetry={telemetry}
           isMockBrowser={isMockBrowser}
           systemSettings={systemSettings}
+          usbTetherStatus={usbTetherStatus}
+          onOpenMacros={() => setMacroEditorOpen(true)}
           onToggleOledBlackout={handleToggleOled}
           onDisconnect={handleDisconnect}
           onToggleRunInBackground={handleToggleRunInBackground}
           onToggleLaunchOnStartup={handleToggleLaunchOnStartup}
+          onInstallTetherGuard={handleInstallTetherGuard}
+          onUninstallTetherGuard={handleUninstallTetherGuard}
           onHideToTray={handleHideToTray}
         />
+
+        {telemetry.connected && telemetry.version_mismatch && !versionMismatchDismissed && (
+          <div
+            role="status"
+            className="w-full border-b border-amber-400 bg-amber-50 text-amber-950"
+          >
+            <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 md:px-6 py-2">
+              <div className="flex items-center gap-2 min-w-0 font-mono text-[10px] sm:text-[11px] font-semibold tracking-wide leading-snug">
+                <AlertTriangle size={13} className="shrink-0 text-amber-700" aria-hidden="true" />
+                <span>
+                  VERSION MISMATCH · PC v{telemetry.app_version} ↔ PHONE v
+                  {telemetry.peer_app_version ?? '?'} — Update both apps for full compatibility
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVersionMismatchDismissed(true)}
+                aria-label="Dismiss version mismatch warning"
+                className="shrink-0 inline-flex h-6 w-6 items-center justify-center border border-amber-400/80 bg-amber-100/80 font-mono text-xs font-bold text-amber-900 hover:bg-amber-200 hover:border-amber-600 transition-colors cursor-pointer"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        )}
 
         <TelemetryStrip telemetry={telemetry} />
 
@@ -637,13 +791,15 @@ export function App() {
                 telemetry={telemetry}
                 devices={devices}
                 trustedDevices={trustedDevices}
+                usbTetherStatus={usbTetherStatus}
+                autoConnectUsbTether={autoConnectUsbTether}
                 scanning={scanning}
-                pairingUri={pairingUri}
                 onScan={refreshDevices}
-                onConnectUsb={handleConnectUsb}
-                onConnectWifi={handleConnectWifi}
+                onConnectUsbTether={handleConnectUsbTether}
+                onInstallTetherGuard={handleInstallTetherGuard}
+                onToggleAutoConnectUsbTether={handleToggleAutoConnectUsbTether}
+                onToggleTetherGuardPaused={handleToggleTetherGuardPaused}
                 onClearTrusted={handleClearTrusted}
-                onOpenQrRequest={handleOpenQr}
               />
 
               <AudioPanel
@@ -669,6 +825,12 @@ export function App() {
           </div>
         </main>
       </div>
+
+      <MacroEditorModal
+        open={macroEditorOpen}
+        connected={telemetry.connected}
+        onClose={() => setMacroEditorOpen(false)}
+      />
     </div>
   );
 }

@@ -1,11 +1,15 @@
 //! Persistent desktop engine settings (`%APPDATA%\NectAda\settings.json`) and
 //! lightweight Windows fullscreen-game detection via `SHQueryUserNotificationState`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
-use nectada_proto::{CameraLens, LatencyMode, VideoCodec, VideoPreset};
+use nectada_proto::{
+    CameraLens, DockMacroAccent, DockMacroButton, LatencyMode, VideoCodec, VideoPreset,
+    MAX_CUSTOM_DOCK_MACROS,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -80,6 +84,188 @@ impl Default for CameraSettings {
     }
 }
 
+/// Action executed on the PC when a custom OLED Dock button is tapped on the phone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CustomMacroAction {
+    Hotkey { modifiers: Vec<String>, key: String },
+    Preset { preset: String },
+    NectadaToggle { target: String },
+    AppLaunch { path: String },
+}
+
+/// User-configurable OLED Dock button persisted on the PC; only display metadata is synced to phone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomDockMacro {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub sublabel: String,
+    #[serde(default)]
+    pub accent: DockMacroAccent,
+    pub action: CustomMacroAction,
+}
+
+impl CustomDockMacro {
+    /// Convert to display-only wire metadata sent PC -> Phone via `ControlMessage::SyncDockMacros`.
+    pub fn to_wire_button(&self) -> DockMacroButton {
+        DockMacroButton {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            sublabel: self.sublabel.clone(),
+            accent: self.accent,
+        }
+    }
+}
+
+/// The 6 built-in OLED Dock macro buttons matching NectAda's classic Touch Bar strip.
+pub fn default_dock_macros() -> Vec<CustomDockMacro> {
+    vec![
+        CustomDockMacro {
+            id: "default_escape".to_string(),
+            label: "ESC".to_string(),
+            sublabel: "KEY".to_string(),
+            accent: DockMacroAccent::Neutral,
+            action: CustomMacroAction::Preset {
+                preset: "escape".to_string(),
+            },
+        },
+        CustomDockMacro {
+            id: "default_snip".to_string(),
+            label: "SNIP".to_string(),
+            sublabel: "WIN+SHIFT+S".to_string(),
+            accent: DockMacroAccent::Neutral,
+            action: CustomMacroAction::Preset {
+                preset: "snip".to_string(),
+            },
+        },
+        CustomDockMacro {
+            id: "default_task_view".to_string(),
+            label: "TASK VIEW".to_string(),
+            sublabel: "WIN+TAB".to_string(),
+            accent: DockMacroAccent::Neutral,
+            action: CustomMacroAction::Preset {
+                preset: "task_view".to_string(),
+            },
+        },
+        CustomDockMacro {
+            id: "default_emoji".to_string(),
+            label: "EMOJI".to_string(),
+            sublabel: "WIN+.".to_string(),
+            accent: DockMacroAccent::Neutral,
+            action: CustomMacroAction::Preset {
+                preset: "emoji".to_string(),
+            },
+        },
+        CustomDockMacro {
+            id: "default_desktop".to_string(),
+            label: "DESKTOP".to_string(),
+            sublabel: "WIN+D".to_string(),
+            accent: DockMacroAccent::Neutral,
+            action: CustomMacroAction::Preset {
+                preset: "show_desktop".to_string(),
+            },
+        },
+        CustomDockMacro {
+            id: "default_lock_pc".to_string(),
+            label: "LOCK PC".to_string(),
+            sublabel: "WIN+L".to_string(),
+            accent: DockMacroAccent::Amber,
+            action: CustomMacroAction::Preset {
+                preset: "lock_pc".to_string(),
+            },
+        },
+    ]
+}
+
+fn clamp_trimmed_chars(raw: &str, max_chars: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Sanitize user-configured custom Dock macros:
+/// - Clamps list length to [`MAX_CUSTOM_DOCK_MACROS`] (8)
+/// - Trims and clamps `label` <= 18 chars (fallback `"MACRO N"` if empty)
+/// - Trims and clamps `sublabel` <= 20 chars
+/// - Guarantees every entry has a non-empty unique `id`
+/// - Normalizes action strings cleanly
+pub fn sanitize_dock_macros(raw: Vec<CustomDockMacro>) -> Vec<CustomDockMacro> {
+    let mut out = Vec::with_capacity(raw.len().min(MAX_CUSTOM_DOCK_MACROS));
+    let mut seen_ids = HashSet::new();
+    let mut next_gen = 1usize;
+
+    for (idx, item) in raw.into_iter().take(MAX_CUSTOM_DOCK_MACROS).enumerate() {
+        let mut id: String = item
+            .id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(32)
+            .collect();
+        if id.is_empty() || seen_ids.contains(&id) {
+            loop {
+                let candidate = format!("macro_{next_gen}");
+                next_gen += 1;
+                if !seen_ids.contains(&candidate) {
+                    id = candidate;
+                    break;
+                }
+            }
+        }
+        seen_ids.insert(id.clone());
+
+        let mut label = clamp_trimmed_chars(&item.label, 18);
+        if label.is_empty() {
+            label = format!("MACRO {}", idx + 1);
+        }
+        let sublabel = clamp_trimmed_chars(&item.sublabel, 20);
+
+        let action = match item.action {
+            CustomMacroAction::Hotkey { modifiers, key } => {
+                let mut seen_mods = HashSet::new();
+                let clean_mods = modifiers
+                    .into_iter()
+                    .map(|m| m.trim().to_ascii_lowercase())
+                    .filter(|m| !m.is_empty() && seen_mods.insert(m.clone()))
+                    .collect();
+                let clean_key = key.trim().to_ascii_uppercase();
+                CustomMacroAction::Hotkey {
+                    modifiers: clean_mods,
+                    key: clean_key,
+                }
+            }
+            CustomMacroAction::Preset { preset } => CustomMacroAction::Preset {
+                preset: preset.trim().to_ascii_lowercase(),
+            },
+            CustomMacroAction::NectadaToggle { target } => CustomMacroAction::NectadaToggle {
+                target: target.trim().to_ascii_lowercase(),
+            },
+            CustomMacroAction::AppLaunch { path } => CustomMacroAction::AppLaunch {
+                path: path.trim().to_string(),
+            },
+        };
+
+        out.push(CustomDockMacro {
+            id,
+            label,
+            sublabel,
+            accent: item.accent,
+            action,
+        });
+    }
+
+    out
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// Complete desktop settings owned and persisted by `nectada-core` so headless
 /// `--background` tray boots apply user preferences without spawning WebView2.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +275,10 @@ pub struct AppSettings {
     pub mic: MicSettings,
     pub camera: CameraSettings,
     pub run_in_background: bool,
+    #[serde(default = "default_true")]
+    pub auto_connect_usb_tether: bool,
+    #[serde(default = "default_dock_macros")]
+    pub dock_macros: Vec<CustomDockMacro>,
 }
 
 impl Default for AppSettings {
@@ -98,6 +288,8 @@ impl Default for AppSettings {
             mic: MicSettings::default(),
             camera: CameraSettings::default(),
             run_in_background: true,
+            auto_connect_usb_tether: true,
+            dock_macros: default_dock_macros(),
         }
     }
 }
@@ -198,6 +390,7 @@ impl AppSettings {
         } else {
             self.mic.gain = self.mic.gain.clamp(0.0, 16.0);
         }
+        self.dock_macros = sanitize_dock_macros(std::mem::take(&mut self.dock_macros));
     }
 }
 
@@ -289,6 +482,28 @@ mod tests {
                 lock_ae_af: true,
             },
             run_in_background: false,
+            auto_connect_usb_tether: false,
+            dock_macros: vec![
+                CustomDockMacro {
+                    id: "custom_discord".to_string(),
+                    label: "MUTE MIC".to_string(),
+                    sublabel: "CTRL+SHIFT+M".to_string(),
+                    accent: DockMacroAccent::Live,
+                    action: CustomMacroAction::Hotkey {
+                        modifiers: vec!["ctrl".to_string(), "shift".to_string()],
+                        key: "M".to_string(),
+                    },
+                },
+                CustomDockMacro {
+                    id: "custom_app".to_string(),
+                    label: "NOTEPAD".to_string(),
+                    sublabel: "APP".to_string(),
+                    accent: DockMacroAccent::Gold,
+                    action: CustomMacroAction::AppLaunch {
+                        path: r"C:\Windows\System32\notepad.exe".to_string(),
+                    },
+                },
+            ],
         };
 
         custom.save_to(&path).expect("save settings");
@@ -315,16 +530,86 @@ mod tests {
         std::fs::write(&corrupt, b"{not valid json!!!").unwrap();
         assert_eq!(AppSettings::load_from(&corrupt), AppSettings::default());
 
-        // Partial JSON fills omitted fields from Default.
+        // Partial / legacy JSON without auto_connect_usb_tether fills omitted fields from Default (true).
         let partial = dir.join("partial.json");
         std::fs::write(&partial, br#"{"run_in_background": false}"#).unwrap();
         let loaded = AppSettings::load_from(&partial);
         assert!(!loaded.run_in_background);
+        assert!(loaded.auto_connect_usb_tether);
         assert_eq!(loaded.speaker, SpeakerSettings::default());
         assert_eq!(loaded.mic, MicSettings::default());
         assert_eq!(loaded.camera, CameraSettings::default());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_dock_macros_clamps_count_lengths_and_deduplicates_ids() {
+        let mut raw = Vec::new();
+        for i in 0..12 {
+            raw.push(CustomDockMacro {
+                id: if i == 0 {
+                    "   ".to_string()
+                } else {
+                    "dup_id".to_string()
+                },
+                label: if i == 0 {
+                    "   ".to_string()
+                } else {
+                    format!("VERY_LONG_MACRO_LABEL_NUMBER_{i}")
+                },
+                sublabel: format!("SUBLABEL_EXCEEDING_TWENTY_CHARS_{i}"),
+                accent: DockMacroAccent::Neutral,
+                action: CustomMacroAction::Hotkey {
+                    modifiers: vec![" CTRL ".to_string(), "ctrl".to_string(), "Shift".to_string()],
+                    key: " f12 ".to_string(),
+                },
+            });
+        }
+
+        let clean = sanitize_dock_macros(raw);
+        assert_eq!(clean.len(), MAX_CUSTOM_DOCK_MACROS);
+
+        let mut ids = HashSet::new();
+        for m in &clean {
+            assert!(!m.id.is_empty());
+            assert!(ids.insert(m.id.clone()), "duplicate id {}", m.id);
+            assert!(m.label.chars().count() <= 18, "label too long: {}", m.label);
+            assert!(!m.label.is_empty());
+            assert!(
+                m.sublabel.chars().count() <= 20,
+                "sublabel too long: {}",
+                m.sublabel
+            );
+            assert_eq!(
+                m.action,
+                CustomMacroAction::Hotkey {
+                    modifiers: vec!["ctrl".to_string(), "shift".to_string()],
+                    key: "F12".to_string(),
+                }
+            );
+        }
+        assert_eq!(clean[0].label, "MACRO 1");
+
+        let wire = clean[1].to_wire_button();
+        assert_eq!(wire.id, clean[1].id);
+        assert_eq!(wire.label, clean[1].label);
+        assert_eq!(wire.sublabel, clean[1].sublabel);
+        assert_eq!(wire.accent, clean[1].accent);
+    }
+
+    #[test]
+    fn default_dock_macros_match_expected_six_buttons() {
+        let defs = default_dock_macros();
+        assert_eq!(defs.len(), 6);
+        assert_eq!(defs[0].label, "ESC");
+        assert_eq!(defs[0].sublabel, "KEY");
+        assert_eq!(defs[1].label, "SNIP");
+        assert_eq!(defs[2].label, "TASK VIEW");
+        assert_eq!(defs[3].label, "EMOJI");
+        assert_eq!(defs[4].label, "DESKTOP");
+        assert_eq!(defs[5].label, "LOCK PC");
+        assert_eq!(defs[5].accent, DockMacroAccent::Amber);
     }
 
     #[test]

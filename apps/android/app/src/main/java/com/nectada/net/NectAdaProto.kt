@@ -39,6 +39,7 @@ object NectAdaProto {
     const val MAX_TCP_SPLIT_VIDEO_PAYLOAD: Int = 32_768
     const val MAX_USB_VIDEO_FRAME_BYTES: Int = 2 * 1024 * 1024
     const val MAX_CONTROL_FRAME_BYTES: Int = 1_048_576
+    const val MAX_CUSTOM_DOCK_MACROS: Int = 8
     const val DSCP_EF_TOS: Int = 0xB8
     const val DSCP_AF41_TOS: Int = 0x88
 
@@ -565,6 +566,173 @@ enum class AuthMode {
 }
 
 @Serializable
+enum class DockAction {
+    @SerialName("toggle_mic")
+    TOGGLE_MIC,
+
+    @SerialName("toggle_speaker")
+    TOGGLE_SPEAKER,
+
+    @SerialName("toggle_camera")
+    TOGGLE_CAMERA,
+
+    @SerialName("toggle_torch")
+    TOGGLE_TORCH,
+
+    @SerialName("cycle_lens")
+    CYCLE_LENS,
+
+    @SerialName("media_prev")
+    MEDIA_PREV,
+
+    @SerialName("media_play_pause")
+    MEDIA_PLAY_PAUSE,
+
+    @SerialName("media_next")
+    MEDIA_NEXT,
+
+    @SerialName("key_escape")
+    KEY_ESCAPE,
+
+    @SerialName("screen_snip")
+    SCREEN_SNIP,
+
+    @SerialName("task_view")
+    TASK_VIEW,
+
+    @SerialName("emoji_picker")
+    EMOJI_PICKER,
+
+    @SerialName("clipboard_history")
+    CLIPBOARD_HISTORY,
+
+    @SerialName("show_desktop")
+    SHOW_DESKTOP,
+
+    @SerialName("lock_pc")
+    LOCK_PC,
+
+    @SerialName("hd2_reinforce_wasd")
+    HD2_REINFORCE_WASD,
+
+    @SerialName("hd2_reinforce_arrows")
+    HD2_REINFORCE_ARROWS,
+
+    @SerialName("hd2_hellbomb_wasd")
+    HD2_HELLBOMB_WASD,
+
+    @SerialName("hd2_hellbomb_arrows")
+    HD2_HELLBOMB_ARROWS,
+
+    @SerialName("hd2_buzzard_napalm_wasd")
+    HD2_BUZZARD_NAPALM_WASD,
+
+    @SerialName("hd2_buzzard_napalm_arrows")
+    HD2_BUZZARD_NAPALM_ARROWS,
+
+    @SerialName("hd2_buzzard_mini_nuke_wasd")
+    HD2_BUZZARD_MINI_NUKE_WASD,
+
+    @SerialName("hd2_buzzard_mini_nuke_arrows")
+    HD2_BUZZARD_MINI_NUKE_ARROWS
+}
+
+@Serializable
+enum class ClipboardKind {
+    @SerialName("empty")
+    EMPTY,
+
+    @SerialName("text")
+    TEXT,
+
+    @SerialName("image")
+    IMAGE,
+
+    @SerialName("files")
+    FILES,
+
+    @SerialName("protected")
+    PROTECTED
+}
+
+@Serializable
+enum class StratagemDir {
+    @SerialName("up")
+    UP,
+
+    @SerialName("down")
+    DOWN,
+
+    @SerialName("left")
+    LEFT,
+
+    @SerialName("right")
+    RIGHT
+}
+
+@Serializable
+enum class DockMacroAccent {
+    @SerialName("neutral")
+    NEUTRAL,
+
+    @SerialName("live")
+    LIVE,
+
+    @SerialName("amber")
+    AMBER,
+
+    @SerialName("gold")
+    GOLD
+}
+
+@Serializable
+data class DockMacroButton(
+    @SerialName("id") val id: String,
+    @SerialName("label") val label: String,
+    @SerialName("sublabel") val sublabel: String = "",
+    @SerialName("accent") val accent: DockMacroAccent = DockMacroAccent.NEUTRAL
+)
+
+fun defaultDockMacroButtons(): List<DockMacroButton> = listOf(
+    DockMacroButton(
+        id = "preset-escape",
+        label = "ESC",
+        sublabel = "KEY",
+        accent = DockMacroAccent.NEUTRAL
+    ),
+    DockMacroButton(
+        id = "preset-snip",
+        label = "SNIP",
+        sublabel = "WIN+SHIFT+S",
+        accent = DockMacroAccent.NEUTRAL
+    ),
+    DockMacroButton(
+        id = "preset-task-view",
+        label = "TASK VIEW",
+        sublabel = "WIN+TAB",
+        accent = DockMacroAccent.NEUTRAL
+    ),
+    DockMacroButton(
+        id = "preset-emoji",
+        label = "EMOJI",
+        sublabel = "WIN+.",
+        accent = DockMacroAccent.NEUTRAL
+    ),
+    DockMacroButton(
+        id = "preset-desktop",
+        label = "DESKTOP",
+        sublabel = "WIN+D",
+        accent = DockMacroAccent.NEUTRAL
+    ),
+    DockMacroButton(
+        id = "preset-lock",
+        label = "LOCK PC",
+        sublabel = "WIN+L",
+        accent = DockMacroAccent.AMBER
+    )
+)
+
+@Serializable
 sealed interface ControlMessage {
     @Serializable
     @SerialName("auth_init")
@@ -574,7 +742,8 @@ sealed interface ControlMessage {
         @SerialName("host_name") val hostName: String,
         @SerialName("client_eph_pub") val clientEphPub: String,
         @SerialName("client_nonce") val clientNonce: String,
-        @SerialName("has_psk") val hasPsk: Boolean
+        @SerialName("has_psk") val hasPsk: Boolean,
+        @SerialName("app_version") val appVersion: String? = null
     ) : ControlMessage
 
     @Serializable
@@ -602,7 +771,8 @@ sealed interface ControlMessage {
         @SerialName("native_sample_rate") val nativeSampleRate: Long,
         @SerialName("native_burst_frames") val nativeBurstFrames: Long,
         @SerialName("speaker_udp_port") val speakerUdpPort: Int,
-        @SerialName("upstream_udp_port") val upstreamUdpPort: Int
+        @SerialName("upstream_udp_port") val upstreamUdpPort: Int,
+        @SerialName("app_version") val appVersion: String? = null
     ) : ControlMessage
 
     @Serializable
@@ -686,5 +856,46 @@ sealed interface ControlMessage {
     @SerialName("heartbeat")
     data class Heartbeat(
         @SerialName("timestamp_us") val timestampUs: Long
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("dock_action")
+    data class DockActionMessage(
+        @SerialName("action") val action: DockAction
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("run_stratagem")
+    data class RunStratagem(
+        @SerialName("sequence") val sequence: List<StratagemDir>,
+        @SerialName("use_arrows") val useArrows: Boolean
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("dock_state")
+    data class DockState(
+        @SerialName("speaker_enabled") val speakerEnabled: Boolean = false,
+        @SerialName("mic_enabled") val micEnabled: Boolean = false,
+        @SerialName("camera_enabled") val cameraEnabled: Boolean = false,
+        @SerialName("torch_enabled") val torchEnabled: Boolean = false,
+        @SerialName("lens") val lens: CameraLens = CameraLens.FRONT,
+        @SerialName("media_source") val mediaSource: String? = null,
+        @SerialName("media_title") val mediaTitle: String? = null,
+        @SerialName("media_artist") val mediaArtist: String? = null,
+        @SerialName("media_playing") val mediaPlaying: Boolean = false,
+        @SerialName("clipboard_kind") val clipboardKind: ClipboardKind = ClipboardKind.EMPTY,
+        @SerialName("clipboard_preview") val clipboardPreview: String? = null
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("sync_dock_macros")
+    data class SyncDockMacros(
+        @SerialName("macros") val macros: List<DockMacroButton>
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("run_custom_macro")
+    data class RunCustomMacro(
+        @SerialName("id") val id: String
     ) : ControlMessage
 }

@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nectada_core::{
-    AppSettings, AudioDeviceInfo, DiscoveredDevice, NectAdaEngine, PreviewFrame, TelemetrySnapshot,
-    TrustedDeviceInfo,
+    AppSettings, AudioDeviceInfo, CustomDockMacro, DiscoveredDevice, NectAdaEngine, PreviewFrame,
+    TelemetrySnapshot, TrustedDeviceInfo, UpdateCheckResult, UsbTetherStatus,
 };
-use nectada_proto::{CameraLens, LatencyMode, VideoCodec, VideoPreset};
+use nectada_proto::{CameraLens, LatencyMode, VideoCodec, VideoPreset, CONTROL_PORT};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
@@ -19,6 +19,7 @@ struct AppBehaviorState {
     run_in_background: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
     creating_window: Arc<AtomicBool>,
+    suppress_usb_tether_auto: Arc<AtomicBool>,
 }
 
 struct UiActivityState {
@@ -157,32 +158,96 @@ async fn discover_devices(state: State<'_, EngineState>) -> Result<Vec<Discovere
 }
 
 #[tauri::command]
-async fn connect_usb(
+async fn connect_usb_tether(
     state: State<'_, EngineState>,
+    behavior: State<'_, AppBehaviorState>,
     ui: State<'_, UiActivityState>,
-    serial: Option<String>,
+    host: String,
+    port: u16,
+    local_bind_ip: Option<String>,
     pairing_pin: Option<String>,
 ) -> Result<(), String> {
-    let res = state.0.connect_usb(serial, pairing_pin).await.map_err(map_err);
+    behavior
+        .suppress_usb_tether_auto
+        .store(false, Ordering::Release);
+    let res = state
+        .0
+        .connect_usb_tether(host, port, local_bind_ip, pairing_pin)
+        .await
+        .map_err(map_err);
     ui.notify_state_changed();
     res
 }
 
 #[tauri::command]
-async fn connect_wifi(
+async fn get_usb_tether_status(state: State<'_, EngineState>) -> Result<UsbTetherStatus, String> {
+    let engine = state.0.clone();
+    tokio::task::spawn_blocking(move || engine.usb_tether_status())
+        .await
+        .map_err(|e| format!("USB tether status task failed: {e}"))
+}
+
+#[tauri::command]
+async fn install_tether_guard(
+    app: tauri::AppHandle,
     state: State<'_, EngineState>,
     ui: State<'_, UiActivityState>,
-    host: String,
-    port: u16,
-    pairing_pin: Option<String>,
-) -> Result<(), String> {
-    let res = state
-        .0
-        .connect_wifi(host, port, pairing_pin)
+) -> Result<UsbTetherStatus, String> {
+    let engine = state.0.clone();
+    let status = tokio::task::spawn_blocking(move || engine.install_tether_guard())
         .await
-        .map_err(map_err);
+        .map_err(|e| format!("tether guard install task failed: {e}"))?
+        .map_err(map_err)?;
+    let _ = app.emit("usb-tether-changed", &status);
     ui.notify_state_changed();
-    res
+    Ok(status)
+}
+
+#[tauri::command]
+async fn uninstall_tether_guard(
+    app: tauri::AppHandle,
+    state: State<'_, EngineState>,
+    ui: State<'_, UiActivityState>,
+) -> Result<UsbTetherStatus, String> {
+    let engine = state.0.clone();
+    let status = tokio::task::spawn_blocking(move || engine.uninstall_tether_guard())
+        .await
+        .map_err(|e| format!("tether guard uninstall task failed: {e}"))?
+        .map_err(map_err)?;
+    let _ = app.emit("usb-tether-changed", &status);
+    ui.notify_state_changed();
+    Ok(status)
+}
+
+#[tauri::command]
+fn set_auto_connect_usb_tether(
+    state: State<'_, EngineState>,
+    behavior: State<'_, AppBehaviorState>,
+    enabled: bool,
+) {
+    if enabled {
+        behavior
+            .suppress_usb_tether_auto
+            .store(false, Ordering::Release);
+    }
+    state.0.set_auto_connect_usb_tether(enabled);
+}
+
+#[tauri::command]
+async fn set_tether_guard_paused(
+    app: tauri::AppHandle,
+    state: State<'_, EngineState>,
+    ui: State<'_, UiActivityState>,
+    paused: bool,
+) -> Result<UsbTetherStatus, String> {
+    let engine = state.0.clone();
+    let status = tokio::task::spawn_blocking(move || engine.set_tether_guard_paused(paused))
+        .await
+        .map_err(|e| format!("tether guard pause task failed: {e}"))?
+        .map_err(map_err)?;
+    let _ = app.emit("usb-tether-changed", &status);
+    ui.notify_state_changed();
+    Ok(status)
 }
 
 #[tauri::command]
@@ -203,8 +268,12 @@ fn clear_trusted_devices(state: State<'_, EngineState>) -> Result<(), String> {
 #[tauri::command]
 async fn disconnect(
     state: State<'_, EngineState>,
+    behavior: State<'_, AppBehaviorState>,
     ui: State<'_, UiActivityState>,
 ) -> Result<(), String> {
+    behavior
+        .suppress_usb_tether_auto
+        .store(true, Ordering::Release);
     let res = state.0.disconnect().await.map_err(map_err);
     ui.notify_state_changed();
     res
@@ -327,11 +396,6 @@ fn get_latest_preview_frame_raw(state: State<'_, EngineState>) -> tauri::ipc::Re
 }
 
 #[tauri::command]
-fn get_local_pairing_uri(state: State<'_, EngineState>) -> String {
-    state.0.get_local_pairing_uri()
-}
-
-#[tauri::command]
 fn get_launch_on_startup() -> Result<bool, String> {
     startup::is_launch_on_startup_enabled()
 }
@@ -344,6 +408,48 @@ fn set_launch_on_startup(enabled: bool) -> Result<(), String> {
 #[tauri::command]
 fn get_app_settings(state: State<'_, EngineState>) -> AppSettings {
     state.0.get_settings()
+}
+
+#[tauri::command]
+fn get_dock_macros(state: State<'_, EngineState>) -> Vec<CustomDockMacro> {
+    state.0.get_dock_macros()
+}
+
+#[tauri::command]
+fn set_dock_macros(
+    state: State<'_, EngineState>,
+    macros: Vec<CustomDockMacro>,
+) -> Result<Vec<CustomDockMacro>, String> {
+    state.0.set_dock_macros(macros).map_err(map_err)
+}
+
+#[tauri::command]
+fn reset_dock_macros(state: State<'_, EngineState>) -> Result<Vec<CustomDockMacro>, String> {
+    state.0.reset_dock_macros().map_err(map_err)
+}
+
+#[tauri::command]
+async fn browse_macro_app() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(nectada_core::dock::browse_macro_app)
+        .await
+        .map_err(|e| format!("file picker task failed: {e}"))
+}
+
+#[tauri::command]
+async fn get_diagnostics_report(state: State<'_, EngineState>) -> Result<String, String> {
+    let engine = state.0.clone();
+    tokio::task::spawn_blocking(move || engine.diagnostics_report())
+        .await
+        .map_err(|e| format!("diagnostics report task failed: {e}"))
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    tokio::task::spawn_blocking(|| {
+        nectada_core::dock::check_github_latest_release(env!("CARGO_PKG_VERSION"))
+    })
+    .await
+    .map_err(|e| format!("update check task failed: {e}"))
 }
 
 #[tauri::command]
@@ -386,7 +492,10 @@ pub fn run() {
     let initial_run_in_bg = engine.get_settings().run_in_background;
     let run_in_bg_flag = Arc::new(AtomicBool::new(initial_run_in_bg));
     let quitting_flag = Arc::new(AtomicBool::new(false));
+    let suppress_usb_tether_auto = Arc::new(AtomicBool::new(false));
     let emitter_engine = engine.clone();
+    let watcher_engine = engine.clone();
+    let watcher_suppress = Arc::clone(&suppress_usb_tether_auto);
 
     let app = tauri::Builder::default()
         .manage(EngineState(engine))
@@ -394,6 +503,7 @@ pub fn run() {
             run_in_background: Arc::clone(&run_in_bg_flag),
             quitting: Arc::clone(&quitting_flag),
             creating_window: Arc::new(AtomicBool::new(false)),
+            suppress_usb_tether_auto: Arc::clone(&suppress_usb_tether_auto),
         })
         .manage(UiActivityState::default())
         .setup(move |app| {
@@ -468,6 +578,7 @@ pub fn run() {
 
                 let mut last_telemetry: Option<Instant> = None;
                 let mut was_audio_active = false;
+                let mut last_remote_settings_rev = emitter_engine.remote_settings_revision();
 
                 loop {
                     if !is_main_window_active(&app_handle) {
@@ -486,8 +597,16 @@ pub fn run() {
                         TELEMETRY_INTERVAL
                     };
 
+                    let cur_remote_rev = emitter_engine.remote_settings_revision();
+                    let remote_changed = cur_remote_rev != last_remote_settings_rev;
+                    if remote_changed {
+                        last_remote_settings_rev = cur_remote_rev;
+                        let settings = emitter_engine.get_settings();
+                        let _ = app_handle.emit("settings-changed", &settings);
+                    }
+
                     let now = Instant::now();
-                    let dirty = telemetry_dirty.swap(false, Ordering::AcqRel);
+                    let dirty = telemetry_dirty.swap(false, Ordering::AcqRel) || remote_changed;
                     let due_for_telemetry = last_telemetry
                         .map(|t| now.duration_since(t) >= telemetry_interval)
                         .unwrap_or(true);
@@ -525,6 +644,119 @@ pub fn run() {
                         _ = tokio::time::sleep(sleep_dur) => {}
                         _ = ui_wakeup.notified() => {}
                     }
+                }
+            });
+
+            // Lightweight USB Tether plug-in & auto-connect watcher (runs only when disconnected
+            // or UI window is open; 0% overhead during active fullscreen gaming sessions).
+            let tether_app = app.handle().clone();
+            let tether_ui_dirty = app.state::<UiActivityState>().telemetry_dirty.clone();
+            let tether_ui_wakeup = app.state::<UiActivityState>().wakeup.clone();
+            let tether_ui_active = app.state::<UiActivityState>().active.clone();
+            tauri::async_runtime::spawn(async move {
+                const IDLE_POLL: Duration = Duration::from_secs(2);
+                const CONNECTED_POLL: Duration = Duration::from_secs(5);
+                const RETRY_BACKOFF: Duration = Duration::from_secs(6);
+
+                let mut last_status: Option<UsbTetherStatus> = None;
+                let mut last_attempt: Option<(String, Instant)> = None;
+                let mut prev_connected = false;
+
+                loop {
+                    let connected = watcher_engine.telemetry().connected;
+                    let window_active = is_main_window_active(&tether_app);
+                    let auto_enabled = watcher_engine.get_settings().auto_connect_usb_tether;
+
+                    if prev_connected && !connected {
+                        // Session dropped (watchdog, cable reset, or manual DROP): immediately
+                        // refresh UI telemetry and clear retry backoff so auto-connect recovers fast.
+                        tether_ui_dirty.store(true, Ordering::Release);
+                        if tether_ui_active.load(Ordering::Acquire) {
+                            tether_ui_wakeup.notify_one();
+                        }
+                        last_attempt = None;
+                    }
+                    prev_connected = connected;
+
+                    if connected {
+                        // While already connected, only refresh tether guard status if window is visible.
+                        if window_active {
+                            let eng = watcher_engine.clone();
+                            if let Ok(status) =
+                                tokio::task::spawn_blocking(move || eng.usb_tether_status()).await
+                            {
+                                if last_status.as_ref() != Some(&status) {
+                                    last_status = Some(status.clone());
+                                    let _ = tether_app.emit("usb-tether-changed", &status);
+                                }
+                            }
+                        }
+                        tokio::time::sleep(IDLE_POLL).await;
+                        continue;
+                    }
+
+                    if !window_active && !auto_enabled {
+                        tokio::time::sleep(CONNECTED_POLL).await;
+                        continue;
+                    }
+
+                    let eng = watcher_engine.clone();
+                    let status = match tokio::task::spawn_blocking(move || eng.usb_tether_status())
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(_) => {
+                            tokio::time::sleep(IDLE_POLL).await;
+                            continue;
+                        }
+                    };
+
+                    if status.adapters.is_empty() {
+                        // Cable unplugged or USB Tethering turned off: re-arm auto-connect for next plug-in.
+                        watcher_suppress.store(false, Ordering::Release);
+                        last_attempt = None;
+                    }
+
+                    if last_status.as_ref() != Some(&status) {
+                        last_status = Some(status.clone());
+                        if window_active {
+                            let _ = tether_app.emit("usb-tether-changed", &status);
+                        }
+                    }
+
+                    if auto_enabled
+                        && !watcher_suppress.load(Ordering::Acquire)
+                        && watcher_engine.has_trusted_devices()
+                    {
+                        if let Some(adapter) = status.adapters.iter().find(|a| a.phone_ip.is_some())
+                        {
+                            if let Some(phone_ip) = adapter.phone_ip.clone() {
+                                let in_backoff = last_attempt
+                                    .as_ref()
+                                    .map(|(ip, t)| *ip == phone_ip && t.elapsed() < RETRY_BACKOFF)
+                                    .unwrap_or(false);
+                                if !in_backoff {
+                                    last_attempt = Some((phone_ip.clone(), Instant::now()));
+                                    let res = watcher_engine
+                                        .connect_usb_tether(
+                                            phone_ip,
+                                            CONTROL_PORT,
+                                            Some(adapter.pc_ip.clone()),
+                                            None,
+                                        )
+                                        .await;
+                                    if res.is_ok() {
+                                        tether_ui_dirty.store(true, Ordering::Release);
+                                        if tether_ui_active.load(Ordering::Acquire) {
+                                            tether_ui_wakeup.notify_one();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    tokio::time::sleep(IDLE_POLL).await;
                 }
             });
             Ok(())
@@ -584,8 +816,12 @@ pub fn run() {
             list_playback_devices,
             list_vbcable_sinks,
             discover_devices,
-            connect_usb,
-            connect_wifi,
+            connect_usb_tether,
+            get_usb_tether_status,
+            install_tether_guard,
+            uninstall_tether_guard,
+            set_auto_connect_usb_tether,
+            set_tether_guard_paused,
             disconnect,
             list_trusted_devices,
             unpair_device,
@@ -599,10 +835,15 @@ pub fn run() {
             get_telemetry,
             get_latest_preview_frame,
             get_latest_preview_frame_raw,
-            get_local_pairing_uri,
             get_launch_on_startup,
             set_launch_on_startup,
             get_app_settings,
+            get_dock_macros,
+            set_dock_macros,
+            reset_dock_macros,
+            browse_macro_app,
+            get_diagnostics_report,
+            check_for_updates,
             set_run_in_background,
             hide_to_tray,
             quit_app,

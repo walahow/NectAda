@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -5,12 +7,23 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.isFile) {
+        keystorePropsFile.inputStream().use { load(it) }
+    }
+}
+
+fun signingProp(propKey: String, envKey: String): String? =
+    keystoreProps.getProperty(propKey)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(envKey)?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "com.nectada"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.nectada"
+        applicationId = "com.walahow.nectada"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
@@ -31,12 +44,27 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val sf = signingProp("storeFile", "NECTADA_KEYSTORE_PATH")
+            if (sf != null) {
+                storeFile = rootProject.file(sf)
+                storePassword = signingProp("storePassword", "NECTADA_KEYSTORE_PASSWORD")
+                keyAlias = signingProp("keyAlias", "NECTADA_KEY_ALIAS")
+                keyPassword = signingProp("keyPassword", "NECTADA_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
             isDebuggable = false
-            signingConfig = signingConfigs.getByName("debug")
+            val releaseSigning = signingConfigs.getByName("release")
+            if (releaseSigning.storeFile != null) {
+                signingConfig = releaseSigning
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="126dp"
+    android:height="126dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <group android:translateX="-276" android:translateY="-306">
+    </group>
+    <group android:translateX="-11158" android:translateY="-283.61" android:scaleX="2.3415" android:scaleY="2.2439">
+        <path android:fillColor="#DC6455" android:fillType="evenOdd" android:pathData="M 4798.688 200.107 a 51 51 0 0 0 -1.692 3.828 h -10.185 a 41.3 41.3 0 0 1 7.779 -8.104 z m 46.722 -4.276 a 41.3 41.3 0 0 1 7.779 8.104 h -10.185 a 51 51 0 0 0 -1.692 -3.828 z m -11.182 11.669 h 6.488 c 2.036 6.031 3.201 13.03 3.201 20.493 V 228 h -22.209 v -19.023 l 5.552 5.793 z m -15.936 1.477 V 228 h -22.209 v -0.007 c 0 -7.463 1.165 -14.462 3.201 -20.493 h 6.488 l 6.968 7.27 z M 4779 228 c 0 -7.466 2 -14.468 5.492 -20.5 h 11.236 c -1.956 6.138 -3.061 13.11 -3.061 20.5 z m 68.333 0 c 0 -7.39 -1.105 -14.362 -3.061 -20.5 h 11.236 A 40.8 40.8 0 0 1 4861 228 z" />
+    </group>
+    <group android:translateX="-4968" android:translateY="-306">
+        <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="m 5074 460 -30 -30 v -36 h 12 c 0 -22.077 17.923 -40 40 -40 s 40 17.923 40 40 h 12 v 36 l -30 30 6 6 12 -12 8 8 -31 31 -8 -8 11 -11 -6 -6 -0.565 0.565 c -7.42 7.42 -19.45 7.42 -26.87 0 L 5082 468 l -6 6 11 11 -8 8 -31 -31 8 -8 12 12 z m 22 -34 c -2.208 0 -4 1.792 -4 4 s 1.792 4 4 4 4 -1.792 4 -4 -1.792 -4 -4 -4 m -14 8 c -2.208 0 -4 1.792 -4 4 s 1.792 4 4 4 4 -1.792 4 -4 -1.792 -4 -4 -4 m 14 24 c -2.208 0 -4 1.792 -4 4 s 1.792 4 4 4 4 -1.792 4 -4 -1.792 -4 -4 -4 m 32 -64 h -64 v 24 l 12 12 20 -12 20 12 12 -12 z m -32 48 c -2.208 0 -4 1.792 -4 4 s 1.792 4 4 4 4 -1.792 4 -4 -1.792 -4 -4 -4 m 14 -8 c -2.208 0 -4 1.792 -4 4 s 1.792 4 4 4 4 -1.792 4 -4 -1.792 -4 -4 -4 m -28 16 c -2.208 0 -4 1.792 -4 4 s 1.792 4 4 4 4 -1.792 4 -4 -1.792 -4 -4 -4 m 28 0 c -2.208 0 -4 1.792 -4 4 s 1.792 4 4 4 4 -1.792 4 -4 -1.792 -4 -4 -4" />
+    </group>
+</vector>

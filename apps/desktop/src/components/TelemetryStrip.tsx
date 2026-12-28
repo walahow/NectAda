@@ -7,11 +7,7 @@ interface TelemetryStripProps {
 
 export const TelemetryStrip = memo(function TelemetryStrip({ telemetry }: TelemetryStripProps) {
 
-  const linkLabel = !telemetry.connected
-    ? 'IDLE'
-    : telemetry.link_kind === 'usb'
-    ? 'USB'
-    : 'WI-FI';
+  const linkLabel = !telemetry.connected ? 'IDLE' : 'USB TETHER';
 
   const audioFormat = `${(telemetry.sample_rate / 1000).toFixed(0)} KHZ / ${telemetry.bit_depth}-BIT`;
 

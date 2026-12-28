@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="126dp"
+    android:height="126dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <group android:translateX="-276" android:translateY="-306">
+        <group android:translateX="-828">
+            <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="M 1220.0 490.0 a 12.0 12.0 0 1 0 24.0 0 a 12.0 12.0 0 1 0 -24.0 0 Z" />
+        </group>
+        <group android:translateX="-860">
+            <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="M 1220.0 490.0 a 12.0 12.0 0 1 0 24.0 0 a 12.0 12.0 0 1 0 -24.0 0 Z" />
+        </group>
+        <group android:translateX="-892">
+            <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="M 1220.0 490.0 a 12.0 12.0 0 1 0 24.0 0 a 12.0 12.0 0 1 0 -24.0 0 Z" />
+        </group>
+        <group android:translateX="1692" android:translateY="-56" android:scaleX="-1" android:scaleY="1">
+            <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="M 1220.0 490.0 a 12.0 12.0 0 1 0 24.0 0 a 12.0 12.0 0 1 0 -24.0 0 Z" />
+        </group>
+        <group android:translateX="1692" android:translateY="-88" android:scaleX="-1" android:scaleY="1">
+            <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="M 1220.0 490.0 a 12.0 12.0 0 1 0 24.0 0 a 12.0 12.0 0 1 0 -24.0 0 Z" />
+        </group>
+        <group android:translateX="1692" android:translateY="-120" android:scaleX="-1" android:scaleY="1">
+            <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="M 1220.0 490.0 a 12.0 12.0 0 1 0 24.0 0 a 12.0 12.0 0 1 0 -24.0 0 Z" />
+        </group>
+        <path android:fillColor="#DC6455" android:fillType="evenOdd" android:pathData="M 322.072 481.13 312 463 l 85 -36 36 -85 18.13 10.072 C 444.537 355.344 440 362.146 440 370 c 0 6.539 3.145 12.35 8.004 16 -4.859 3.65 -8.004 9.461 -8.004 16 s 3.145 12.35 8.004 16 c -4.859 3.65 -8.004 9.461 -8.004 16 0 11.038 8.962 20 20 20 v 15 l 29 29 7 28 -28 -7 -29 -29 h -15 c 0 -11.038 -8.962 -20 -20 -20 -6.539 0 -12.35 3.145 -16 8.004 -3.65 -4.859 -9.461 -8.004 -16 -8.004 s -12.35 3.145 -16 8.004 c -3.65 -4.859 -9.461 -8.004 -16 -8.004 -7.854 0 -14.656 4.537 -17.928 11.13 M 360 390 l 16 -48 12 12 v 64 h -64 l -12 -12 z" />
+    </group>
+</vector>

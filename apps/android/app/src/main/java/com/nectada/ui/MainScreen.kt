@@ -1,10 +1,14 @@
 package com.nectada.ui
 
 import android.os.Build
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,16 +28,19 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.nectada.BuildConfig
 import com.nectada.service.LinkStatus
 import com.nectada.service.LinkUiState
 import com.nectada.service.PermissionSnapshot
@@ -44,22 +51,24 @@ fun MainScreen(
     state: LinkUiState,
     permissions: PermissionSnapshot,
     onToggleService: () -> Unit,
-    onToggleWifiMode: (Boolean) -> Unit,
     onRotatePin: () -> Unit,
     onUnpairAll: () -> Unit,
     onEnterBlackout: () -> Unit,
+    onOpenUsbTethering: () -> Unit,
     onRequestMicPermission: () -> Unit,
     onRequestCameraPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit
 ) {
+    val view = LocalView.current
+
     val statusColor = when (state.status) {
-        LinkStatus.USB_LINK, LinkStatus.WIFI_LINK -> NectAdaColors.EmeraldLive
+        LinkStatus.USB_TETHER_LINK -> NectAdaColors.EmeraldLive
         LinkStatus.LISTENING -> NectAdaColors.AmberWarn
         LinkStatus.ERROR -> NectAdaColors.RedAlert
         LinkStatus.IDLE -> NectAdaColors.InkMuted
     }
     val statusBg = when (state.status) {
-        LinkStatus.USB_LINK, LinkStatus.WIFI_LINK -> NectAdaColors.EmeraldTint
+        LinkStatus.USB_TETHER_LINK -> NectAdaColors.EmeraldTint
         LinkStatus.LISTENING -> NectAdaColors.AmberTint
         LinkStatus.ERROR -> NectAdaColors.RedTint
         LinkStatus.IDLE -> NectAdaColors.SurfaceSubtle
@@ -92,7 +101,7 @@ fun MainScreen(
                         color = NectAdaColors.InkPrimary
                     )
                     Text(
-                        text = "v${BuildConfig.VERSION_NAME} · ANDROID API ${Build.VERSION.SDK_INT}",
+                        text = "v${state.appVersion} · ANDROID API ${Build.VERSION.SDK_INT}",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         letterSpacing = 1.0.sp,
@@ -114,10 +123,9 @@ fun MainScreen(
                         pulse = state.isLinked || state.status == LinkStatus.LISTENING
                     )
                     Text(
-                        text = if (state.status == LinkStatus.USB_LINK && state.usbVideoDedicated) {
-                            "USB · DUAL-PIPE"
-                        } else {
-                            state.status.label
+                        text = when {
+                            state.status == LinkStatus.USB_TETHER_LINK && state.usbVideoDedicated -> "USB TETHER · DUAL-PIPE"
+                            else -> state.status.label
                         },
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
@@ -125,6 +133,44 @@ fun MainScreen(
                         letterSpacing = 0.8.sp,
                         color = if (state.isLinked) NectAdaColors.InkPrimary else statusColor
                     )
+                }
+            }
+
+            if (state.versionMismatch && state.peerAppVersion != null) {
+                DraftingFrame(
+                    modifier = Modifier.fillMaxWidth(),
+                    cropMarkColor = NectAdaColors.AmberWarn
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(NectAdaColors.AmberTint)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            LiveDiamond(color = NectAdaColors.AmberWarn, pulse = false, size = 7.dp)
+                            Text(
+                                text = "VERSION MISMATCH · PHONE v${state.appVersion} ↔ PC v${state.peerAppVersion}",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.6.sp,
+                                color = NectAdaColors.InkPrimary
+                            )
+                        }
+                        HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
+                        Text(
+                            text = "Update both PC & Android apps for full compatibility.",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            fontFamily = FontFamily.SansSerif,
+                            fontSize = 11.sp,
+                            color = NectAdaColors.InkSecondary
+                        )
+                    }
                 }
             }
 
@@ -149,16 +195,18 @@ fun MainScreen(
                             letterSpacing = 1.0.sp,
                             color = NectAdaColors.InkSecondary
                         )
+                        val endpointBadgeText = when {
+                            state.usbVideoDedicated -> "DUAL-PIPE :49203"
+                            state.usbTetherIp != null -> "USB TETHER READY"
+                            else -> "TETHER STANDBY"
+                        }
+                        val endpointBadgeLive = state.usbVideoDedicated || state.usbTetherIp != null
                         Text(
-                            text = when {
-                                state.usbVideoDedicated -> "DUAL-PIPE :49203"
-                                state.mdnsActive -> "mDNS LIVE"
-                                else -> "mDNS IDLE"
-                            },
+                            text = endpointBadgeText,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 10.sp,
                             letterSpacing = 0.8.sp,
-                            color = if (state.usbVideoDedicated || state.mdnsActive) {
+                            color = if (endpointBadgeLive) {
                                 NectAdaColors.EmeraldLive
                             } else {
                                 NectAdaColors.InkMuted
@@ -171,15 +219,16 @@ fun MainScreen(
                         modifier = Modifier.padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        val showUsbTetherEndpoint = state.usbTetherIp != null
                         Text(
-                            text = if (state.wifiModeEnabled) {
-                                "${state.localIp}:${state.controlPort}"
+                            text = if (showUsbTetherEndpoint) {
+                                "${state.usbTetherIp}:${state.controlPort} (USB TETHER)"
                             } else {
-                                "127.0.0.1:${state.controlPort} (USB)"
+                                "AWAITING USB TETHER"
                             },
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 20.sp,
+                            fontSize = if (showUsbTetherEndpoint) 15.sp else 18.sp,
                             letterSpacing = 0.4.sp,
                             color = NectAdaColors.InkPrimary
                         )
@@ -191,6 +240,62 @@ fun MainScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val tetherOn = state.usbTetherIp != null
+                        val tetherInteraction = remember { MutableInteractionSource() }
+                        val tetherPressed by tetherInteraction.collectIsPressedAsState()
+                        val tetherScale by animateFloatAsState(
+                            targetValue = if (tetherPressed) 0.97f else 1f,
+                            animationSpec = tween(durationMillis = 60),
+                            label = "tetherBtnScale"
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .graphicsLayer {
+                                    scaleX = tetherScale
+                                    scaleY = tetherScale
+                                }
+                                .background(
+                                    when {
+                                        tetherPressed -> NectAdaColors.SurfaceSubtle
+                                        tetherOn -> NectAdaColors.EmeraldTint
+                                        else -> NectAdaColors.SurfaceWhite
+                                    }
+                                )
+                                .border(
+                                    1.dp,
+                                    if (tetherOn) NectAdaColors.EmeraldBorder else NectAdaColors.InkPrimary
+                                )
+                                .clickable(
+                                    interactionSource = tetherInteraction,
+                                    indication = null,
+                                    onClick = {
+                                        view.performNectAdaTapHaptic()
+                                        onOpenUsbTethering()
+                                    }
+                                )
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "USB TETHERING SETTINGS",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.9.sp,
+                                color = NectAdaColors.InkPrimary
+                            )
+                            Text(
+                                text = if (tetherOn) "ON · OPEN ↗" else "OPEN ↗",
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.8.sp,
+                                color = if (tetherOn) NectAdaColors.EmeraldLive else NectAdaColors.InkSecondary
+                            )
+                        }
                         Spacer(modifier = Modifier.height(2.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -235,53 +340,6 @@ fun MainScreen(
                     }
                     HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
 
-                    // Transport Mode Selector (USB ONLY default vs WI-FI + USB)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .background(if (!state.wifiModeEnabled) NectAdaColors.InkPrimary else NectAdaColors.SurfaceWhite)
-                                .border(1.dp, NectAdaColors.InkPrimary)
-                                .clickable { onToggleWifiMode(false) }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "USB ONLY (SAFE)",
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp,
-                                letterSpacing = 0.8.sp,
-                                color = if (!state.wifiModeEnabled) NectAdaColors.SurfaceWhite else NectAdaColors.InkPrimary
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .background(if (state.wifiModeEnabled) NectAdaColors.InkPrimary else NectAdaColors.SurfaceWhite)
-                                .border(1.dp, NectAdaColors.InkPrimary)
-                                .clickable { onToggleWifiMode(true) }
-                                .padding(vertical = 8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "WI-FI + USB",
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 10.sp,
-                                letterSpacing = 0.8.sp,
-                                color = if (state.wifiModeEnabled) NectAdaColors.SurfaceWhite else NectAdaColors.InkPrimary
-                            )
-                        }
-                    }
-
-                    HorizontalDivider(color = NectAdaColors.BorderHairline, thickness = 1.dp)
-
                     // 6-Digit Pairing PIN & Revoke Controls
                     val formattedPin = if (state.pairingPin.length == 6) {
                         "${state.pairingPin.substring(0, 3)} ${state.pairingPin.substring(3, 6)}"
@@ -314,10 +372,29 @@ fun MainScreen(
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (state.serviceRunning) {
+                                val pinInteraction = remember { MutableInteractionSource() }
+                                val pinPressed by pinInteraction.collectIsPressedAsState()
+                                val pinScale by animateFloatAsState(
+                                    targetValue = if (pinPressed) 0.94f else 1f,
+                                    animationSpec = tween(durationMillis = 55),
+                                    label = "newPinScale"
+                                )
                                 Box(
                                     modifier = Modifier
+                                        .graphicsLayer {
+                                            scaleX = pinScale
+                                            scaleY = pinScale
+                                        }
+                                        .background(if (pinPressed) NectAdaColors.SurfaceSubtle else NectAdaColors.SurfaceWhite)
                                         .border(1.dp, NectAdaColors.InkPrimary)
-                                        .clickable(onClick = onRotatePin)
+                                        .clickable(
+                                            interactionSource = pinInteraction,
+                                            indication = null,
+                                            onClick = {
+                                                view.performNectAdaConfirmHaptic()
+                                                onRotatePin()
+                                            }
+                                        )
                                         .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
                                     Text(
@@ -330,10 +407,29 @@ fun MainScreen(
                                 }
                             }
                             if (state.trustedPcCount > 0) {
+                                val unpairInteraction = remember { MutableInteractionSource() }
+                                val unpairPressed by unpairInteraction.collectIsPressedAsState()
+                                val unpairScale by animateFloatAsState(
+                                    targetValue = if (unpairPressed) 0.94f else 1f,
+                                    animationSpec = tween(durationMillis = 55),
+                                    label = "unpairScale"
+                                )
                                 Box(
                                     modifier = Modifier
+                                        .graphicsLayer {
+                                            scaleX = unpairScale
+                                            scaleY = unpairScale
+                                        }
+                                        .background(if (unpairPressed) NectAdaColors.RedTint else NectAdaColors.SurfaceWhite)
                                         .border(1.dp, NectAdaColors.RedAlert)
-                                        .clickable(onClick = onUnpairAll)
+                                        .clickable(
+                                            interactionSource = unpairInteraction,
+                                            indication = null,
+                                            onClick = {
+                                                view.performNectAdaConfirmHaptic()
+                                                onUnpairAll()
+                                            }
+                                        )
                                         .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
                                     Text(
@@ -525,7 +621,10 @@ fun MainScreen(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Button(
-                    onClick = onToggleService,
+                    onClick = {
+                        view.performNectAdaConfirmHaptic()
+                        onToggleService()
+                    },
                     shape = RectangleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (state.serviceRunning) NectAdaColors.RedAlert else NectAdaColors.InkPrimary,
@@ -545,7 +644,10 @@ fun MainScreen(
                 }
 
                 OutlinedButton(
-                    onClick = onEnterBlackout,
+                    onClick = {
+                        view.performNectAdaTapHaptic()
+                        onEnterBlackout()
+                    },
                     shape = RectangleShape,
                     border = BorderStroke(1.dp, NectAdaColors.InkPrimary),
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -557,7 +659,7 @@ fun MainScreen(
                         .height(48.dp)
                 ) {
                     Text(
-                        text = "OLED BLACKOUT",
+                        text = "OLED DOCK",
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 11.sp,
@@ -622,11 +724,10 @@ fun MainScreen(
             }
 
             // Capabilities footer
-            val wifiLl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "ON" else "HIGH_PERF"
             val keyLl = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "ON" else "STD"
             val fgs34 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) "TYPED" else "COMPAT"
             Text(
-                text = "WIFI-LL:$wifiLl · KEY-LL:$keyLl · FGS:$fgs34 · USB :49201/49203 · UDP :49201/49202",
+                text = "KEY-LL:$keyLl · FGS:$fgs34 · USB TETHER :49200 / :49201 / :49203",
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.sp,
                 letterSpacing = 0.5.sp,
@@ -769,10 +870,29 @@ private fun PermissionRow(
                 color = NectAdaColors.InkSecondary
             )
         }
+        val grantView = LocalView.current
+        val grantInteraction = remember { MutableInteractionSource() }
+        val grantPressed by grantInteraction.collectIsPressedAsState()
+        val grantScale by animateFloatAsState(
+            targetValue = if (grantPressed) 0.94f else 1f,
+            animationSpec = tween(durationMillis = 55),
+            label = "grantScale"
+        )
         Box(
             modifier = Modifier
-                .background(NectAdaColors.InkPrimary)
-                .clickable(onClick = onGrant)
+                .graphicsLayer {
+                    scaleX = grantScale
+                    scaleY = grantScale
+                }
+                .background(if (grantPressed) NectAdaColors.InkSecondary else NectAdaColors.InkPrimary)
+                .clickable(
+                    interactionSource = grantInteraction,
+                    indication = null,
+                    onClick = {
+                        grantView.performNectAdaTapHaptic()
+                        onGrant()
+                    }
+                )
                 .padding(horizontal = 12.dp, vertical = 6.dp)
         ) {
             Text(

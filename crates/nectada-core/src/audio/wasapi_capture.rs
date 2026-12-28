@@ -451,12 +451,27 @@ fn run_capture_loop(
             &stop_flag,
         ) {
             Ok(true) => {
-                // Default Windows playback device changed — immediately reopen on the new device!
-                info!("Windows default playback device changed; switching WASAPI loopback...");
+                // Default Windows playback device changed or endpoint invalidated (e.g. headphone
+                // plug/unplug or wake from sleep) — reopen WASAPI loopback cleanly!
+                info!("Windows playback device changed or invalidated; reopening WASAPI loopback...");
+                for _ in 0..3 {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
                 continue;
             }
             Ok(false) => break,
-            Err(err) => return Err(err),
+            Err(err) => {
+                warn!("WASAPI loopback capture open/run error ({err:#}); retrying in 250ms...");
+                for _ in 0..5 {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
         }
     }
     Ok(())
@@ -586,6 +601,7 @@ fn run_capture_once(
         };
         let mut consecutive_silent_packets = 0u32;
         let mut switched_default = false;
+        let mut device_invalidated = false;
 
         while !stop_flag.load(Ordering::Acquire) {
             let _ = WaitForSingleObject(wait_handle, 10);
@@ -608,8 +624,13 @@ fn run_capture_once(
             }
 
             loop {
-                let Ok(packet_frames) = capture_client.GetNextPacketSize() else {
-                    break;
+                let packet_frames = match capture_client.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        warn!("WASAPI GetNextPacketSize failed ({err}); reopening capture endpoint");
+                        device_invalidated = true;
+                        break;
+                    }
                 };
                 if packet_frames == 0 {
                     break;
@@ -617,10 +638,11 @@ fn run_capture_once(
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut num_frames = 0u32;
                 let mut buf_flags = 0u32;
-                if capture_client
+                if let Err(err) = capture_client
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
-                    .is_err()
                 {
+                    warn!("WASAPI GetBuffer failed ({err}); reopening capture endpoint");
+                    device_invalidated = true;
                     break;
                 }
 
@@ -683,6 +705,11 @@ fn run_capture_once(
                     shared.peak_r_bits.store(pr.to_bits(), Ordering::Relaxed);
                     let _ = tx.try_send(frame);
                 });
+            }
+
+            if device_invalidated {
+                switched_default = true;
+                break;
             }
         }
 

@@ -452,6 +452,84 @@ pub enum AuthMode {
     Psk,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockAction {
+    ToggleMic,
+    ToggleSpeaker,
+    ToggleCamera,
+    ToggleTorch,
+    CycleLens,
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    KeyEscape,
+    ScreenSnip,
+    TaskView,
+    EmojiPicker,
+    ClipboardHistory,
+    ShowDesktop,
+    LockPc,
+    Hd2ReinforceWasd,
+    Hd2ReinforceArrows,
+    Hd2HellbombWasd,
+    Hd2HellbombArrows,
+    Hd2BuzzardNapalmWasd,
+    Hd2BuzzardNapalmArrows,
+    Hd2BuzzardMiniNukeWasd,
+    Hd2BuzzardMiniNukeArrows,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardKind {
+    #[default]
+    Empty,
+    Text,
+    Image,
+    Files,
+    Protected,
+}
+
+/// Strictly-typed directional input for Helldivers 2 stratagems (never arbitrary keys).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StratagemDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Hard upper bound on stratagem sequence length accepted by the PC engine.
+pub const MAX_STRATAGEM_LEN: usize = 12;
+
+/// Hard upper bound on user-configured custom Deck macro buttons synced to the phone.
+pub const MAX_CUSTOM_DOCK_MACROS: usize = 8;
+
+/// Monochrome/OLED visual accent for a custom Dock button synced from PC to Phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DockMacroAccent {
+    #[default]
+    Neutral,
+    Live,
+    Amber,
+    Gold,
+}
+
+/// Display-only metadata for a custom Dock button sent PC -> Phone.
+/// The phone never receives or executes raw commands/paths; it only sends back `RunCustomMacro { id }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DockMacroButton {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub sublabel: String,
+    #[serde(default)]
+    pub accent: DockMacroAccent,
+}
+
 /// JSON messages sent over Control TCP (:49200) with a 4-byte LE length prefix.
 /// Messages after `AuthOk` are encrypted with AES-256-GCM via [`crypto::ControlCipher`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -464,6 +542,8 @@ pub enum ControlMessage {
         client_eph_pub: String,
         client_nonce: String,
         has_psk: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
     },
     AuthChallenge {
         protocol_version: u16,
@@ -483,6 +563,8 @@ pub enum ControlMessage {
         native_burst_frames: u32,
         speaker_udp_port: u16,
         upstream_udp_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app_version: Option<String>,
     },
     AuthError {
         reason: String,
@@ -536,6 +618,32 @@ pub enum ControlMessage {
     },
     Heartbeat {
         timestamp_us: u64,
+    },
+    DockAction {
+        action: DockAction,
+    },
+    RunStratagem {
+        sequence: Vec<StratagemDir>,
+        use_arrows: bool,
+    },
+    DockState {
+        speaker_enabled: bool,
+        mic_enabled: bool,
+        camera_enabled: bool,
+        torch_enabled: bool,
+        lens: CameraLens,
+        media_source: Option<String>,
+        media_title: Option<String>,
+        media_artist: Option<String>,
+        media_playing: bool,
+        clipboard_kind: ClipboardKind,
+        clipboard_preview: Option<String>,
+    },
+    SyncDockMacros {
+        macros: Vec<DockMacroButton>,
+    },
+    RunCustomMacro {
+        id: String,
     },
 }
 
@@ -670,6 +778,142 @@ mod tests {
         assert_eq!(len + 4, framed.len());
         let decoded: ControlMessage = serde_json::from_slice(&framed[4..]).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn dock_messages_json_roundtrip() {
+        let action = ControlMessage::DockAction {
+            action: DockAction::MediaPlayPause,
+        };
+        let framed = encode_control_frame(&action).unwrap();
+        let decoded: ControlMessage = serde_json::from_slice(&framed[4..]).unwrap();
+        assert_eq!(decoded, action);
+        assert!(std::str::from_utf8(&framed[4..])
+            .unwrap()
+            .contains(r#""type":"dock_action""#));
+
+        let hd2 = ControlMessage::DockAction {
+            action: DockAction::Hd2ReinforceArrows,
+        };
+        let hd2_framed = encode_control_frame(&hd2).unwrap();
+        let hd2_decoded: ControlMessage = serde_json::from_slice(&hd2_framed[4..]).unwrap();
+        assert_eq!(hd2_decoded, hd2);
+        assert!(std::str::from_utf8(&hd2_framed[4..])
+            .unwrap()
+            .contains(r#""action":"hd2_reinforce_arrows""#));
+
+        for action in [
+            DockAction::Hd2HellbombWasd,
+            DockAction::Hd2HellbombArrows,
+            DockAction::Hd2BuzzardNapalmWasd,
+            DockAction::Hd2BuzzardNapalmArrows,
+            DockAction::Hd2BuzzardMiniNukeWasd,
+            DockAction::Hd2BuzzardMiniNukeArrows,
+        ] {
+            let msg = ControlMessage::DockAction { action };
+            let f = encode_control_frame(&msg).unwrap();
+            let dec: ControlMessage = serde_json::from_slice(&f[4..]).unwrap();
+            assert_eq!(dec, msg);
+        }
+
+        let run_strat = ControlMessage::RunStratagem {
+            sequence: vec![
+                StratagemDir::Up,
+                StratagemDir::Right,
+                StratagemDir::Down,
+                StratagemDir::Down,
+                StratagemDir::Down,
+            ],
+            use_arrows: true,
+        };
+        let rs_framed = encode_control_frame(&run_strat).unwrap();
+        let rs_decoded: ControlMessage = serde_json::from_slice(&rs_framed[4..]).unwrap();
+        assert_eq!(rs_decoded, run_strat);
+        assert!(std::str::from_utf8(&rs_framed[4..])
+            .unwrap()
+            .contains(r#""type":"run_stratagem""#));
+
+        let state = ControlMessage::DockState {
+            speaker_enabled: true,
+            mic_enabled: false,
+            camera_enabled: true,
+            torch_enabled: false,
+            lens: CameraLens::Front,
+            media_source: Some("SPOTIFY".to_string()),
+            media_title: Some("Midnight City".to_string()),
+            media_artist: Some("M83".to_string()),
+            media_playing: true,
+            clipboard_kind: ClipboardKind::Text,
+            clipboard_preview: Some("cargo test --workspace".to_string()),
+        };
+        let framed_state = encode_control_frame(&state).unwrap();
+        let decoded_state: ControlMessage = serde_json::from_slice(&framed_state[4..]).unwrap();
+        assert_eq!(decoded_state, state);
+
+        let sync = ControlMessage::SyncDockMacros {
+            macros: vec![
+                DockMacroButton {
+                    id: "macro-1".to_string(),
+                    label: "MUTE DC".to_string(),
+                    sublabel: "CTRL+SHIFT+M".to_string(),
+                    accent: DockMacroAccent::Amber,
+                },
+                DockMacroButton {
+                    id: "macro-2".to_string(),
+                    label: "SPOTIFY".to_string(),
+                    sublabel: "LAUNCH".to_string(),
+                    accent: DockMacroAccent::Live,
+                },
+            ],
+        };
+        let sync_framed = encode_control_frame(&sync).unwrap();
+        let sync_decoded: ControlMessage = serde_json::from_slice(&sync_framed[4..]).unwrap();
+        assert_eq!(sync_decoded, sync);
+        assert!(std::str::from_utf8(&sync_framed[4..])
+            .unwrap()
+            .contains(r#""type":"sync_dock_macros""#));
+
+        let run_macro = ControlMessage::RunCustomMacro {
+            id: "macro-1".to_string(),
+        };
+        let rm_framed = encode_control_frame(&run_macro).unwrap();
+        let rm_decoded: ControlMessage = serde_json::from_slice(&rm_framed[4..]).unwrap();
+        assert_eq!(rm_decoded, run_macro);
+        assert!(std::str::from_utf8(&rm_framed[4..])
+            .unwrap()
+            .contains(r#""type":"run_custom_macro""#));
+    }
+
+    #[test]
+    fn auth_handshake_app_version_is_optional_and_backward_compatible() {
+        let legacy_init = r#"{"type":"auth_init","protocol_version":2,"client_id":"pc1","host_name":"PC","client_eph_pub":"AA","client_nonce":"BB","has_psk":false}"#;
+        let dec_init: ControlMessage = serde_json::from_str(legacy_init).unwrap();
+        assert_eq!(
+            dec_init,
+            ControlMessage::AuthInit {
+                protocol_version: 2,
+                client_id: "pc1".to_string(),
+                host_name: "PC".to_string(),
+                client_eph_pub: "AA".to_string(),
+                client_nonce: "BB".to_string(),
+                has_psk: false,
+                app_version: None,
+            }
+        );
+
+        let v2_ok = ControlMessage::AuthOk {
+            server_proof: "PP".to_string(),
+            device_name: "Infinix".to_string(),
+            android_api: 36,
+            native_sample_rate: 48000,
+            native_burst_frames: 192,
+            speaker_udp_port: 49201,
+            upstream_udp_port: 49202,
+            app_version: Some("0.1.0".to_string()),
+        };
+        let framed = encode_control_frame(&v2_ok).unwrap();
+        let dec_ok: ControlMessage = serde_json::from_slice(&framed[4..]).unwrap();
+        assert_eq!(dec_ok, v2_ok);
     }
 
     #[test]

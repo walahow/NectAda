@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -20,7 +21,7 @@ import com.nectada.service.PermissionSnapshot
 import com.nectada.service.ServicePermissions
 import com.nectada.ui.MainScreen
 import com.nectada.ui.NectAdaTheme
-import com.nectada.ui.OledBlackoutOverlay
+import com.nectada.ui.OledDockOverlay
 
 class MainActivity : ComponentActivity() {
 
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
         LinkStateRepository.update {
             it.copy(
                 localIp = NetworkInfo.getLocalIpv4Address(),
+                usbTetherIp = NetworkInfo.getUsbTetherInterface()?.ip,
                 trustedPcCount = trust.trustedCount()
             )
         }
@@ -58,9 +60,21 @@ class MainActivity : ComponentActivity() {
                 val uiState by LinkStateRepository.state.collectAsStateWithLifecycle()
 
                 if (uiState.oledBlackout) {
-                    OledBlackoutOverlay(
-                        isLinked = uiState.isLinked,
-                        onWake = { LinkStateRepository.setOledBlackout(false) }
+                    OledDockOverlay(
+                        state = uiState,
+                        onDockAction = { action ->
+                            LinkForegroundService.sendDockAction(action)
+                        },
+                        onRunStratagem = { seq, useArrows ->
+                            LinkForegroundService.sendRunStratagem(seq, useArrows)
+                        },
+                        onRunCustomMacro = { macroId ->
+                            LinkForegroundService.sendRunCustomMacro(macroId)
+                        },
+                        onExit = {
+                            LinkStateRepository.setOledBlackout(false)
+                            LinkForegroundService.notifyDockModeChanged()
+                        }
                     )
                 } else {
                     MainScreen(
@@ -70,11 +84,8 @@ class MainActivity : ComponentActivity() {
                             if (uiState.serviceRunning) {
                                 stopLinkService()
                             } else {
-                                startLinkService(uiState.wifiModeEnabled)
+                                startLinkService()
                             }
-                        },
-                        onToggleWifiMode = { enableWifi ->
-                            setWifiMode(enableWifi)
                         },
                         onRotatePin = {
                             rotatePin()
@@ -84,6 +95,10 @@ class MainActivity : ComponentActivity() {
                         },
                         onEnterBlackout = {
                             LinkStateRepository.setOledBlackout(true)
+                            LinkForegroundService.notifyDockModeChanged()
+                        },
+                        onOpenUsbTethering = {
+                            openUsbTetheringSettings()
                         },
                         onRequestMicPermission = {
                             singlePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -105,17 +120,37 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissions()
-        LinkStateRepository.update { it.copy(localIp = NetworkInfo.getLocalIpv4Address()) }
+        LinkStateRepository.update {
+            it.copy(
+                localIp = NetworkInfo.getLocalIpv4Address(),
+                usbTetherIp = NetworkInfo.getUsbTetherInterface()?.ip
+            )
+        }
+    }
+
+    private fun openUsbTetheringSettings() {
+        val candidates = listOf(
+            Intent("android.settings.TETHER_SETTINGS"),
+            Intent().setClassName("com.android.settings", "com.android.settings.TetherSettings"),
+            Intent(Settings.ACTION_WIRELESS_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+        for (intent in candidates) {
+            val launched = runCatching {
+                startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) return
+        }
     }
 
     private fun refreshPermissions() {
         permissionsState = ServicePermissions.snapshot(this)
     }
 
-    private fun startLinkService(wifiEnabled: Boolean = LinkStateRepository.state.value.wifiModeEnabled) {
+    private fun startLinkService() {
         val intent = Intent(this, LinkForegroundService::class.java).apply {
             action = LinkForegroundService.ACTION_START
-            putExtra(LinkForegroundService.EXTRA_WIFI_ENABLED, wifiEnabled)
         }
         ContextCompat.startForegroundService(this, intent)
     }
@@ -125,17 +160,6 @@ class MainActivity : ComponentActivity() {
             action = LinkForegroundService.ACTION_STOP
         }
         startService(intent)
-    }
-
-    private fun setWifiMode(enabled: Boolean) {
-        LinkStateRepository.update { it.copy(wifiModeEnabled = enabled) }
-        if (LinkStateRepository.state.value.serviceRunning) {
-            val intent = Intent(this, LinkForegroundService::class.java).apply {
-                action = LinkForegroundService.ACTION_SET_WIFI_MODE
-                putExtra(LinkForegroundService.EXTRA_WIFI_ENABLED, enabled)
-            }
-            startService(intent)
-        }
     }
 
     private fun rotatePin() {

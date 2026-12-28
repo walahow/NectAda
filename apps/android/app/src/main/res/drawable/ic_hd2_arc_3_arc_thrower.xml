@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="126dp"
+    android:height="126dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <group android:translateX="-276" android:translateY="-306">
+    </group>
+    <group android:translateX="-276" android:translateY="-306">
+        <group android:translateX="0" android:translateY="-2268">
+            <path android:fillColor="#55B9D2" android:fillType="evenOdd" android:pathData="M 436 2744 h -1 v 9 h -2 v 2 h 2 v 5 a 4 4 0 0 1 -8 0 v -5 h 2 v -2 h -2 v -7 h -14 l -2 2 h -5 l -26 34 h -3 l -19 -9 v -2 l 9 -18 -5 -5 h -8 l -4 -4 h -21 l -19 19 h -7 l -3 -3 v -36 h 9 l 2 -2 h 34 l 2 2 h 3 v -4 h 10 l 10 -10 h 9 v -2 h 12 v 2 h 12 l 7 7 -3 3 -7 -7 h -9 v 3 h 8 v 4 h 5 l 3 3 h 4 v -3 h 8 l 2 2 h 66 l 2 -2 h 4 v 4 h 3 v 2 h 9 l 3 3 h -12 v 2 h 12 l -2 2 h -10 v 4 h -3 v 9 h -9 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 v -2 h -2 v 2 h -2 z m -51 6 q -1.5 3 0 6 h 7 a 2 2 0 0 0 2 -2 v -4 z m 5 9 h -13 l -2 2 -5 10 v 1.337 a 3 3 0 0 0 1.41 2.544 l 4.211 2.632 a 3 3 0 0 0 4.022 -0.788 L 391 2761 z m -15 -39 4 -4 v -3 h -6 l -7 7 z" />
+        </group>
+    </group>
+    <group android:translateX="-276" android:translateY="-306">
+        <group android:translateX="0" android:translateY="-2268">
+            <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="m 312.683 2666.11 -1.366 -8.22 76.4 -12.69 3.232 20.683 31.932 -27.941 4.58 27.481 68.079 -7.564 0.92 8.282 -75.921 8.436 -3.42 -20.519 -32.068 28.059 -4.268 -27.317 z" />
+        </group>
+    </group>
+</vector>

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="126dp"
+    android:height="126dp"
+    android:viewportWidth="256"
+    android:viewportHeight="256">
+    <group android:translateX="-276" android:translateY="-306">
+    </group>
+    <group android:translateX="-4425.6" android:translateY="-2457.6">
+        <group android:scaleX="1.0667" android:scaleY="1.0667">
+            <path android:fillColor="#D4D4D8" android:fillType="evenOdd" android:pathData="M 4284.473 2382.75 H 4201.5 v -7.5 h 82.973 c 1.667 -6.467 7.543 -11.25 14.527 -11.25 8.279 0 15 6.721 15 15 s -6.721 15 -15 15 c -6.984 0 -12.86 -4.783 -14.527 -11.25 m 18.277 -41.25 v 15 h -7.5 v -15 z m 25.418 13.635 -10.606 10.607 -5.304 -5.304 10.607 -10.606 z m 8.332 27.615 h -15 v -7.5 h 15 z m -13.635 25.418 -10.607 -10.606 5.304 -5.304 10.606 10.607 z m -27.615 8.332 v -15 h 7.5 v 15 z m -25.418 -13.635 10.606 -10.607 5.304 5.304 -10.607 10.606 z m 5.303 -53.033 10.607 10.606 -5.304 5.304 -10.606 -10.607 z" />
+        </group>
+    </group>
+    <group android:translateX="-552" android:translateY="-2574">
+        <path android:fillColor="#55B9D2" android:fillType="evenOdd" android:pathData="M 779 2755 h -1 v 1 h -2 v -1 h -14 v 1 h -2 v -1 h -1 v 1 h -2 v -1 h -1 v 1 h -2 v -1 h -1 v 1 h -2 v -1 h -1 v 1 h -2 v -1 h -1 v 1 h -2 v -1 h -2 v 1 h -2 v 2 h 2 v 1 l -1 1 h -9 v 1 l -1 1 h -13 v 2 h -2 v 14 a 2 2 0 0 1 -2 2 h -2 a 2 2 0 0 1 -2 -2 v -14 h -2 v -2 h -2 v 4 h -17 v 5 l 1 1 v 1 h -2 l 1 1 v 1 h -3 a 2 2 0 0 0 -2 2 v 0.586 a 1 1 0 0 1 -0.293 0.707 l -0.414 0.414 a 1 1 0 0 1 -0.707 0.293 h -0.051 c -0.334 0 -0.646 0.167 -0.832 0.445 l -1.16 1.741 a 2 2 0 0 0 -0.234 1.742 l 0.382 1.144 a 2 2 0 0 1 -0.234 1.742 l -0.478 0.717 a 2 2 0 0 1 -2.558 0.679 L 670 2783 l 8.208 -10.943 a 3.97 3.97 0 0 0 0.792 -2.378 4.68 4.68 0 0 0 -4.678 -4.679 H 674 v -5 h -3 v 2 h -8 v 2 l -4 4 h -8 a 4 4 0 0 0 -2.828 1.172 A 4 4 0 0 0 647 2772 v 11 a 1 1 0 0 1 -1 1 h -4 v 1 l -1 1 h -2 l -1 -1 c -1 -10 -6 -20 -13 -20 h -4 v -3 h -6 v -2 h -34 a 4 4 0 0 1 -2.828 -1.172 A 4 4 0 0 1 577 2756 v -20 c 0 -1.061 0.421 -2.078 1.172 -2.828 A 4 4 0 0 1 581 2732 h 10 v -19 h 9 l 3 2 h 3 v -1 h 26 v 1 h 4 v -1 h 5 v 1 h 3 l 3 -2 h 9 v 18 h 11 l 4 4 h 4 v 1 h 9 s 4 -5 14 -5 14 5 14 5 h 4 v -1 h 5 v 1 h 22 v 1 h 2 v -1 h 2 v 1 h 1 v -1 h 2 v 1 h 1 v -1 h 2 v 1 h 1 v -1 h 2 v 1 h 1 v -1 h 2 v 1 h 1 v -1 h 2 v 1 h 12 v -1 h 2 v 1 h 1 v -1 h 2 v 1 s 4 6.927 4 10 v 6 a 2 2 0 0 1 -2 2 v 1 h -2 z" />
+    </group>
+</vector>

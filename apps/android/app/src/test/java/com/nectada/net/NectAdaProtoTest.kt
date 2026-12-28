@@ -140,4 +140,163 @@ class NectAdaProtoTest {
         assertEquals(28.0f, LatencyMode.STABLE.targetBufferMs(isUsb = true), 0.001f)
         assertEquals(40.0f, LatencyMode.STABLE.targetBufferMs(isUsb = false), 0.001f)
     }
+
+    @Test
+    fun dockMessagesJsonMatchesRustSerdeSchema() {
+        val action = ControlMessage.DockActionMessage(DockAction.MEDIA_PLAY_PAUSE)
+        val actionFramed = NectAdaProto.encodeControlFrame(action)
+        val actionJson = actionFramed.copyOfRange(4, actionFramed.size).decodeToString()
+        assertTrue(actionJson.contains("\"type\":\"dock_action\""))
+        assertTrue(actionJson.contains("\"action\":\"media_play_pause\""))
+        assertEquals(action, NectAdaProto.readControlFrame(ByteArrayInputStream(actionFramed)))
+
+        val hd2 = ControlMessage.DockActionMessage(DockAction.HD2_REINFORCE_ARROWS)
+        val hd2Framed = NectAdaProto.encodeControlFrame(hd2)
+        val hd2Json = hd2Framed.copyOfRange(4, hd2Framed.size).decodeToString()
+        assertTrue(hd2Json.contains("\"action\":\"hd2_reinforce_arrows\""))
+        assertEquals(hd2, NectAdaProto.readControlFrame(ByteArrayInputStream(hd2Framed)))
+
+        val runStrat = ControlMessage.RunStratagem(
+            sequence = listOf(StratagemDir.UP, StratagemDir.RIGHT, StratagemDir.DOWN, StratagemDir.DOWN, StratagemDir.DOWN),
+            useArrows = true
+        )
+        val rsFramed = NectAdaProto.encodeControlFrame(runStrat)
+        val rsJson = rsFramed.copyOfRange(4, rsFramed.size).decodeToString()
+        assertTrue(rsJson.contains("\"type\":\"run_stratagem\""))
+        assertTrue(rsJson.contains("\"use_arrows\":true"))
+        assertEquals(runStrat, NectAdaProto.readControlFrame(ByteArrayInputStream(rsFramed)))
+
+        val state = ControlMessage.DockState(
+            speakerEnabled = true,
+            micEnabled = false,
+            cameraEnabled = true,
+            torchEnabled = false,
+            lens = CameraLens.FRONT,
+            mediaSource = "YT MUSIC",
+            mediaTitle = "Instant Crush",
+            mediaArtist = "Daft Punk",
+            mediaPlaying = true,
+            clipboardKind = ClipboardKind.TEXT,
+            clipboardPreview = "hello dock"
+        )
+        val stateFramed = NectAdaProto.encodeControlFrame(state)
+        val stateJson = stateFramed.copyOfRange(4, stateFramed.size).decodeToString()
+        assertTrue(stateJson.contains("\"type\":\"dock_state\""))
+        assertTrue(stateJson.contains("\"clipboard_kind\":\"text\""))
+        assertTrue(stateJson.contains("\"media_playing\":true"))
+        assertEquals(state, NectAdaProto.readControlFrame(ByteArrayInputStream(stateFramed)))
+    }
+
+    @Test
+    fun customDockMacrosJsonMatchesRustSerdeSchema() {
+        val sync = ControlMessage.SyncDockMacros(
+            macros = listOf(
+                DockMacroButton(
+                    id = "preset-snip",
+                    label = "SNIP",
+                    sublabel = "WIN+SHIFT+S",
+                    accent = DockMacroAccent.NEUTRAL
+                ),
+                DockMacroButton(
+                    id = "custom-discord-mute",
+                    label = "DISCORD",
+                    sublabel = "CTRL+SHIFT+M",
+                    accent = DockMacroAccent.LIVE
+                ),
+                DockMacroButton(
+                    id = "preset-lock",
+                    label = "LOCK PC",
+                    sublabel = "WIN+L",
+                    accent = DockMacroAccent.AMBER
+                ),
+                DockMacroButton(
+                    id = "custom-hd2",
+                    label = "HELLDIVERS",
+                    sublabel = "LAUNCH",
+                    accent = DockMacroAccent.GOLD
+                )
+            )
+        )
+        val syncFramed = NectAdaProto.encodeControlFrame(sync)
+        val syncJson = syncFramed.copyOfRange(4, syncFramed.size).decodeToString()
+        assertTrue(syncJson.contains("\"type\":\"sync_dock_macros\""))
+        assertTrue(syncJson.contains("\"accent\":\"neutral\""))
+        assertTrue(syncJson.contains("\"accent\":\"live\""))
+        assertTrue(syncJson.contains("\"accent\":\"amber\""))
+        assertTrue(syncJson.contains("\"accent\":\"gold\""))
+        assertEquals(sync, NectAdaProto.readControlFrame(ByteArrayInputStream(syncFramed)))
+
+        // Minimal Rust payload with omitted default fields (sublabel & accent)
+        val minimalSyncJson =
+            """{"type":"sync_dock_macros","macros":[{"id":"m1","label":"MUTE"}]}"""
+        val decodedMinimal = NectAdaProto.decodeControlPayload(minimalSyncJson.encodeToByteArray())
+        assertEquals(
+            ControlMessage.SyncDockMacros(
+                listOf(DockMacroButton(id = "m1", label = "MUTE", sublabel = "", accent = DockMacroAccent.NEUTRAL))
+            ),
+            decodedMinimal
+        )
+
+        val runMacro = ControlMessage.RunCustomMacro(id = "custom-discord-mute")
+        val runFramed = NectAdaProto.encodeControlFrame(runMacro)
+        val runJson = runFramed.copyOfRange(4, runFramed.size).decodeToString()
+        assertTrue(runJson.contains("\"type\":\"run_custom_macro\""))
+        assertTrue(runJson.contains("\"id\":\"custom-discord-mute\""))
+        assertEquals(runMacro, NectAdaProto.readControlFrame(ByteArrayInputStream(runFramed)))
+
+        // Default presets match Rust built-ins
+        val defaults = defaultDockMacroButtons()
+        assertEquals(6, defaults.size)
+        assertEquals("preset-escape", defaults[0].id)
+        assertEquals("preset-lock", defaults[5].id)
+        assertEquals(DockMacroAccent.AMBER, defaults[5].accent)
+    }
+
+    @Test
+    fun authInitAndAuthOkAppVersionRoundtripAndBackwardCompatibility() {
+        val initWithVersion = ControlMessage.AuthInit(
+            protocolVersion = 2,
+            clientId = "pc-client-01",
+            hostName = "WORKSTATION",
+            clientEphPub = "AAAA",
+            clientNonce = "BBBB",
+            hasPsk = true,
+            appVersion = "0.2.0"
+        )
+        val initFramed = NectAdaProto.encodeControlFrame(initWithVersion)
+        val initJson = initFramed.copyOfRange(4, initFramed.size).decodeToString()
+        assertTrue(initJson.contains("\"type\":\"auth_init\""))
+        assertTrue(initJson.contains("\"app_version\":\"0.2.0\""))
+        assertEquals(initWithVersion, NectAdaProto.readControlFrame(ByteArrayInputStream(initFramed)))
+
+        // Legacy peer omitting app_version must decode cleanly as null
+        val legacyInitJson =
+            """{"type":"auth_init","protocol_version":2,"client_id":"pc-client-01","host_name":"OLDPC","client_eph_pub":"AAAA","client_nonce":"BBBB","has_psk":false}"""
+        val legacyInit = NectAdaProto.decodeControlPayload(legacyInitJson.encodeToByteArray())
+        assertTrue(legacyInit is ControlMessage.AuthInit)
+        assertNull((legacyInit as ControlMessage.AuthInit).appVersion)
+
+        val okWithVersion = ControlMessage.AuthOk(
+            serverProof = "CCCC",
+            deviceName = "Infinix X6886",
+            androidApi = 36L,
+            nativeSampleRate = 48_000L,
+            nativeBurstFrames = 192L,
+            speakerUdpPort = 49201,
+            upstreamUdpPort = 49202,
+            appVersion = "0.1.0"
+        )
+        val okFramed = NectAdaProto.encodeControlFrame(okWithVersion)
+        val okJson = okFramed.copyOfRange(4, okFramed.size).decodeToString()
+        assertTrue(okJson.contains("\"type\":\"auth_ok\""))
+        assertTrue(okJson.contains("\"app_version\":\"0.1.0\""))
+        assertEquals(okWithVersion, NectAdaProto.readControlFrame(ByteArrayInputStream(okFramed)))
+
+        // Legacy peer omitting app_version in AuthOk must decode cleanly as null
+        val legacyOkJson =
+            """{"type":"auth_ok","server_proof":"CCCC","device_name":"Phone","android_api":35,"native_sample_rate":48000,"native_burst_frames":192,"speaker_udp_port":49201,"upstream_udp_port":49202}"""
+        val legacyOk = NectAdaProto.decodeControlPayload(legacyOkJson.encodeToByteArray())
+        assertTrue(legacyOk is ControlMessage.AuthOk)
+        assertNull((legacyOk as ControlMessage.AuthOk).appVersion)
+    }
 }
