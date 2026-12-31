@@ -40,6 +40,8 @@ object NectAdaProto {
     const val MAX_USB_VIDEO_FRAME_BYTES: Int = 2 * 1024 * 1024
     const val MAX_CONTROL_FRAME_BYTES: Int = 1_048_576
     const val MAX_CUSTOM_DOCK_MACROS: Int = 8
+    const val HID_PACKET_LEN: Int = 8
+    const val MAX_INPUT_TEXT_CHARS: Int = 256
     const val DSCP_EF_TOS: Int = 0xB8
     const val DSCP_AF41_TOS: Int = 0x88
 
@@ -55,7 +57,9 @@ object NectAdaProto {
         MIC_PCM(2),
         VIDEO_CHUNK(3),
         PING(4),
-        PONG(5);
+        PONG(5),
+        HID_INPUT(6),
+        DISPLAY_VIDEO(7);
 
         companion object {
             fun fromByte(b: Byte): StreamId? = when (b.toInt() and 0xFF) {
@@ -64,6 +68,8 @@ object NectAdaProto {
                 3 -> VIDEO_CHUNK
                 4 -> PING
                 5 -> PONG
+                6 -> HID_INPUT
+                7 -> DISPLAY_VIDEO
                 else -> null
             }
         }
@@ -898,4 +904,213 @@ sealed interface ControlMessage {
     data class RunCustomMacro(
         @SerialName("id") val id: String
     ) : ControlMessage
+
+    @Serializable
+    @SerialName("input_text")
+    data class InputText(
+        @SerialName("text") val text: String
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("configure_display")
+    data class ConfigureDisplay(
+        @SerialName("enabled") val enabled: Boolean,
+        @SerialName("width") val width: Int,
+        @SerialName("height") val height: Int,
+        @SerialName("fps") val fps: Int,
+        @SerialName("codec") val codec: VideoCodec,
+        @SerialName("bitrate_bps") val bitrateBps: Int
+    ) : ControlMessage
+
+    @Serializable
+    @SerialName("request_display_keyframe")
+    data object RequestDisplayKeyframe : ControlMessage
+
+    @Serializable
+    @SerialName("set_display_active")
+    data class SetDisplayActive(
+        @SerialName("enabled") val enabled: Boolean
+    ) : ControlMessage
+}
+
+enum class HidButton(val value: Int) {
+    LEFT(1),
+    RIGHT(2),
+    MIDDLE(3),
+    X1(4),
+    X2(5);
+
+    companion object {
+        fun fromByte(b: Byte): HidButton? = when (b.toInt() and 0xFF) {
+            1 -> LEFT
+            2 -> RIGHT
+            3 -> MIDDLE
+            4 -> X1
+            5 -> X2
+            else -> null
+        }
+    }
+}
+
+enum class TouchPhase(val value: Int) {
+    DOWN(1),
+    MOVE(2),
+    UP(3),
+    CANCEL(4);
+
+    companion object {
+        fun fromByte(b: Byte): TouchPhase? = when (b.toInt() and 0xFF) {
+            1 -> DOWN
+            2 -> MOVE
+            3 -> UP
+            4 -> CANCEL
+            else -> null
+        }
+    }
+}
+
+sealed interface HidEvent {
+    data class MouseMove(val dx: Int, val dy: Int) : HidEvent
+    data class MouseButton(val button: HidButton, val pressed: Boolean) : HidEvent
+    data class MouseWheel(val deltaX: Int, val deltaY: Int) : HidEvent
+    data class KeyEvent(val scan: Int, val extended: Boolean, val pressed: Boolean) : HidEvent
+    data object ReleaseAll : HidEvent
+    data class MouseMoveAbs(val xNorm: Int, val yNorm: Int) : HidEvent
+    data class TouchContact(
+        val contactId: Int,
+        val phase: TouchPhase,
+        val xNorm: Int,
+        val yNorm: Int
+    ) : HidEvent
+
+    fun encodeInto(dst: ByteArray, offset: Int = 0) {
+        require(offset >= 0 && dst.size - offset >= NectAdaProto.HID_PACKET_LEN) {
+            "buffer too small for HidEvent"
+        }
+        when (this) {
+            is MouseMove -> {
+                dst[offset] = 1
+                dst[offset + 1] = 0
+                NectAdaProto.putU16Le(dst, offset + 2, dx.coerceIn(-32768, 32767) and 0xFFFF)
+                NectAdaProto.putU16Le(dst, offset + 4, dy.coerceIn(-32768, 32767) and 0xFFFF)
+                dst[offset + 6] = 0
+                dst[offset + 7] = 0
+            }
+
+            is MouseButton -> {
+                dst[offset] = 2
+                dst[offset + 1] = button.value.toByte()
+                dst[offset + 2] = if (pressed) 1 else 0
+                dst[offset + 3] = 0
+                dst[offset + 4] = 0
+                dst[offset + 5] = 0
+                dst[offset + 6] = 0
+                dst[offset + 7] = 0
+            }
+
+            is MouseWheel -> {
+                dst[offset] = 3
+                dst[offset + 1] = 0
+                NectAdaProto.putU16Le(dst, offset + 2, deltaX.coerceIn(-32768, 32767) and 0xFFFF)
+                NectAdaProto.putU16Le(dst, offset + 4, deltaY.coerceIn(-32768, 32767) and 0xFFFF)
+                dst[offset + 6] = 0
+                dst[offset + 7] = 0
+            }
+
+            is KeyEvent -> {
+                dst[offset] = 4
+                dst[offset + 1] = if (extended) 1 else 0
+                dst[offset + 2] = if (pressed) 1 else 0
+                dst[offset + 3] = 0
+                NectAdaProto.putU16Le(dst, offset + 4, scan and 0xFFFF)
+                dst[offset + 6] = 0
+                dst[offset + 7] = 0
+            }
+
+            ReleaseAll -> {
+                dst[offset] = 5
+                dst[offset + 1] = 0
+                dst[offset + 2] = 0
+                dst[offset + 3] = 0
+                dst[offset + 4] = 0
+                dst[offset + 5] = 0
+                dst[offset + 6] = 0
+                dst[offset + 7] = 0
+            }
+
+            is MouseMoveAbs -> {
+                dst[offset] = 6
+                dst[offset + 1] = 0
+                NectAdaProto.putU16Le(dst, offset + 2, xNorm.coerceIn(0, 65_535))
+                NectAdaProto.putU16Le(dst, offset + 4, yNorm.coerceIn(0, 65_535))
+                dst[offset + 6] = 0
+                dst[offset + 7] = 0
+            }
+
+            is TouchContact -> {
+                dst[offset] = 7
+                dst[offset + 1] = (contactId and 0xFF).toByte()
+                dst[offset + 2] = phase.value.toByte()
+                dst[offset + 3] = 0
+                NectAdaProto.putU16Le(dst, offset + 4, xNorm.coerceIn(0, 65_535))
+                NectAdaProto.putU16Le(dst, offset + 6, yNorm.coerceIn(0, 65_535))
+            }
+        }
+    }
+
+    fun toBytes(): ByteArray {
+        val buf = ByteArray(NectAdaProto.HID_PACKET_LEN)
+        encodeInto(buf, 0)
+        return buf
+    }
+
+    companion object {
+        fun decode(src: ByteArray, offset: Int = 0, length: Int = src.size - offset): HidEvent? {
+            if (length != NectAdaProto.HID_PACKET_LEN || offset < 0 || offset + length > src.size) {
+                return null
+            }
+            return when (src[offset].toInt() and 0xFF) {
+                1 -> MouseMove(
+                    dx = NectAdaProto.getU16Le(src, offset + 2).toShort().toInt(),
+                    dy = NectAdaProto.getU16Le(src, offset + 4).toShort().toInt()
+                )
+
+                2 -> {
+                    val button = HidButton.fromByte(src[offset + 1]) ?: return null
+                    val pressed = src[offset + 2].toInt() != 0
+                    MouseButton(button = button, pressed = pressed)
+                }
+
+                3 -> MouseWheel(
+                    deltaX = NectAdaProto.getU16Le(src, offset + 2).toShort().toInt(),
+                    deltaY = NectAdaProto.getU16Le(src, offset + 4).toShort().toInt()
+                )
+
+                4 -> KeyEvent(
+                    scan = NectAdaProto.getU16Le(src, offset + 4),
+                    extended = src[offset + 1].toInt() != 0,
+                    pressed = src[offset + 2].toInt() != 0
+                )
+
+                5 -> ReleaseAll
+
+                6 -> MouseMoveAbs(
+                    xNorm = NectAdaProto.getU16Le(src, offset + 2),
+                    yNorm = NectAdaProto.getU16Le(src, offset + 4)
+                )
+
+                7 -> {
+                    val phase = TouchPhase.fromByte(src[offset + 2]) ?: return null
+                    TouchContact(
+                        contactId = src[offset + 1].toInt() and 0xFF,
+                        phase = phase,
+                        xNorm = NectAdaProto.getU16Le(src, offset + 4),
+                        yNorm = NectAdaProto.getU16Le(src, offset + 6)
+                    )
+                }
+
+                else -> null
+            }
+        }
+    }
 }

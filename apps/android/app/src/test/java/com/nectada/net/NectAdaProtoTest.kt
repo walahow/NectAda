@@ -299,4 +299,222 @@ class NectAdaProtoTest {
         assertTrue(legacyOk is ControlMessage.AuthOk)
         assertNull((legacyOk as ControlMessage.AuthOk).appVersion)
     }
+
+    @Test
+    fun hidEventRoundtripAndExactWireByteLayout() {
+        // StreamId.HID_INPUT = 6, DISPLAY_VIDEO = 7
+        assertEquals(NectAdaProto.StreamId.HID_INPUT, NectAdaProto.StreamId.fromByte(6))
+        assertEquals(NectAdaProto.StreamId.DISPLAY_VIDEO, NectAdaProto.StreamId.fromByte(7))
+        assertNull(NectAdaProto.StreamId.fromByte(8))
+        val hidHdr = NectAdaProto.MediaHeader(
+            streamId = NectAdaProto.StreamId.HID_INPUT,
+            flags = 0,
+            seq = 7L,
+            timestampUs = 42_000L
+        )
+        val hdrBytes = hidHdr.toBytes()
+        assertEquals(6.toByte(), hdrBytes[2])
+        assertEquals(hidHdr, NectAdaProto.MediaHeader.decode(hdrBytes))
+
+        // 1. MouseMove with negative dx and positive dy
+        val move = HidEvent.MouseMove(dx = -15, dy = 320)
+        val moveBytes = move.toBytes()
+        assertEquals(NectAdaProto.HID_PACKET_LEN, moveBytes.size)
+        assertArrayEquals(
+            byteArrayOf(1, 0, 0xF1.toByte(), 0xFF.toByte(), 0x40, 0x01, 0, 0),
+            moveBytes
+        )
+        assertEquals(move, HidEvent.decode(moveBytes))
+
+        // Clamping to signed 16-bit bounds
+        val clampedMove = HidEvent.MouseMove(dx = -40_000, dy = 40_000)
+        assertEquals(
+            HidEvent.MouseMove(dx = -32_768, dy = 32_767),
+            HidEvent.decode(clampedMove.toBytes())
+        )
+
+        // 2. MouseButton (all 5 buttons + pressed/released)
+        val expectedButtons = listOf(
+            HidButton.LEFT to 1,
+            HidButton.RIGHT to 2,
+            HidButton.MIDDLE to 3,
+            HidButton.X1 to 4,
+            HidButton.X2 to 5
+        )
+        for ((btn, code) in expectedButtons) {
+            assertEquals(btn, HidButton.fromByte(code.toByte()))
+            val down = HidEvent.MouseButton(btn, pressed = true)
+            assertArrayEquals(byteArrayOf(2, code.toByte(), 1, 0, 0, 0, 0, 0), down.toBytes())
+            assertEquals(down, HidEvent.decode(down.toBytes()))
+
+            val up = HidEvent.MouseButton(btn, pressed = false)
+            assertArrayEquals(byteArrayOf(2, code.toByte(), 0, 0, 0, 0, 0, 0), up.toBytes())
+            assertEquals(up, HidEvent.decode(up.toBytes()))
+        }
+        assertNull(HidButton.fromByte(0))
+        assertNull(HidButton.fromByte(6))
+
+        // 3. MouseWheel with negative deltaX and positive deltaY
+        val wheel = HidEvent.MouseWheel(deltaX = -120, deltaY = 120)
+        val wheelBytes = wheel.toBytes()
+        assertArrayEquals(
+            byteArrayOf(3, 0, 0x88.toByte(), 0xFF.toByte(), 0x78, 0x00, 0, 0),
+            wheelBytes
+        )
+        assertEquals(wheel, HidEvent.decode(wheelBytes))
+
+        // 4. KeyEvent: extended Up arrow (0x48) down + non-extended 'A' (0x1E) up
+        val upArrow = HidEvent.KeyEvent(scan = 0x48, extended = true, pressed = true)
+        val upArrowBytes = upArrow.toBytes()
+        assertArrayEquals(byteArrayOf(4, 1, 1, 0, 0x48, 0x00, 0, 0), upArrowBytes)
+        assertEquals(upArrow, HidEvent.decode(upArrowBytes))
+
+        val keyAUp = HidEvent.KeyEvent(scan = 0x1E, extended = false, pressed = false)
+        assertArrayEquals(byteArrayOf(4, 0, 0, 0, 0x1E, 0x00, 0, 0), keyAUp.toBytes())
+        assertEquals(keyAUp, HidEvent.decode(keyAUp.toBytes()))
+
+        // 5. ReleaseAll
+        val releaseAllBytes = HidEvent.ReleaseAll.toBytes()
+        assertArrayEquals(byteArrayOf(5, 0, 0, 0, 0, 0, 0, 0), releaseAllBytes)
+        assertEquals(HidEvent.ReleaseAll, HidEvent.decode(releaseAllBytes))
+
+        // Non-zero offset encodeInto + decode slice
+        val scratch = ByteArray(24)
+        upArrow.encodeInto(scratch, 8)
+        assertEquals(upArrow, HidEvent.decode(scratch, offset = 8, length = NectAdaProto.HID_PACKET_LEN))
+    }
+
+    @Test
+    fun hidEventRejectsInvalidLengthKindAndButton() {
+        // Short & oversized payloads
+        assertNull(HidEvent.decode(ByteArray(NectAdaProto.HID_PACKET_LEN - 1)))
+        assertNull(HidEvent.decode(ByteArray(NectAdaProto.HID_PACKET_LEN + 1)))
+        assertNull(HidEvent.decode(ByteArray(16), offset = -1, length = NectAdaProto.HID_PACKET_LEN))
+        assertNull(HidEvent.decode(ByteArray(10), offset = 4, length = NectAdaProto.HID_PACKET_LEN))
+
+        // Unknown kinds & invalid touch phase
+        assertNull(HidEvent.decode(byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0)))
+        assertNull(HidEvent.decode(byteArrayOf(7, 0, 0, 0, 0, 0, 0, 0)))
+        assertNull(HidEvent.decode(byteArrayOf(8, 0, 0, 0, 0, 0, 0, 0)))
+
+        // Invalid MouseButton code
+        assertNull(HidEvent.decode(byteArrayOf(2, 0, 1, 0, 0, 0, 0, 0)))
+        assertNull(HidEvent.decode(byteArrayOf(2, 6, 1, 0, 0, 0, 0, 0)))
+    }
+
+    @Test
+    fun inputTextControlMessageJsonMatchesRustSerdeSchema() {
+        val msg = ControlMessage.InputText(text = "hello world! 123")
+        val framed = NectAdaProto.encodeControlFrame(msg)
+        val json = framed.copyOfRange(4, framed.size).decodeToString()
+        assertEquals("""{"type":"input_text","text":"hello world! 123"}""", json)
+        val decoded = NectAdaProto.readControlFrame(ByteArrayInputStream(framed))
+        assertEquals(msg, decoded)
+    }
+
+    @Test
+    fun mouseMoveAbsRoundtripAndExactWireByteLayout() {
+        val origin = HidEvent.MouseMoveAbs(xNorm = 0, yNorm = 0)
+        assertArrayEquals(byteArrayOf(6, 0, 0x00, 0x00, 0x00, 0x00, 0, 0), origin.toBytes())
+        assertEquals(origin, HidEvent.decode(origin.toBytes()))
+
+        val center = HidEvent.MouseMoveAbs(xNorm = 32_767, yNorm = 32_767)
+        assertArrayEquals(
+            byteArrayOf(6, 0, 0xFF.toByte(), 0x7F, 0xFF.toByte(), 0x7F, 0, 0),
+            center.toBytes()
+        )
+        assertEquals(center, HidEvent.decode(center.toBytes()))
+
+        val maxCorner = HidEvent.MouseMoveAbs(xNorm = 65_535, yNorm = 65_535)
+        assertArrayEquals(
+            byteArrayOf(6, 0, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0, 0),
+            maxCorner.toBytes()
+        )
+        assertEquals(maxCorner, HidEvent.decode(maxCorner.toBytes()))
+
+        val asym = HidEvent.MouseMoveAbs(xNorm = 0x1234, yNorm = 0xABCD)
+        assertArrayEquals(
+            byteArrayOf(6, 0, 0x34, 0x12, 0xCD.toByte(), 0xAB.toByte(), 0, 0),
+            asym.toBytes()
+        )
+        assertEquals(asym, HidEvent.decode(asym.toBytes()))
+
+        // 7. TouchContact (all 4 phases)
+        for ((phaseByte, phase) in listOf(
+            1 to TouchPhase.DOWN,
+            2 to TouchPhase.MOVE,
+            3 to TouchPhase.UP,
+            4 to TouchPhase.CANCEL
+        )) {
+            val touch = HidEvent.TouchContact(
+                contactId = 2,
+                phase = phase,
+                xNorm = 0x1234,
+                yNorm = 0xABCD
+            )
+            assertArrayEquals(
+                byteArrayOf(7, 2, phaseByte.toByte(), 0, 0x34, 0x12, 0xCD.toByte(), 0xAB.toByte()),
+                touch.toBytes()
+            )
+            assertEquals(touch, HidEvent.decode(touch.toBytes()))
+        }
+
+        // Out-of-range coordinates clamp cleanly to unsigned 16-bit 0..65535
+        val clamped = HidEvent.MouseMoveAbs(xNorm = -250, yNorm = 99_999)
+        assertEquals(HidEvent.MouseMoveAbs(xNorm = 0, yNorm = 65_535), HidEvent.decode(clamped.toBytes()))
+
+        // Non-zero offset encodeInto + decode slice
+        val scratch = ByteArray(24)
+        asym.encodeInto(scratch, 8)
+        assertEquals(asym, HidEvent.decode(scratch, offset = 8, length = NectAdaProto.HID_PACKET_LEN))
+    }
+
+    @Test
+    fun displayControlMessagesJsonMatchesRustSerdeSchema() {
+        val cfg = ControlMessage.ConfigureDisplay(
+            enabled = true,
+            width = 1920,
+            height = 1080,
+            fps = 60,
+            codec = VideoCodec.H264,
+            bitrateBps = 20_000_000
+        )
+        val cfgFramed = NectAdaProto.encodeControlFrame(cfg)
+        val cfgJson = cfgFramed.copyOfRange(4, cfgFramed.size).decodeToString()
+        assertTrue(cfgJson.contains("\"type\":\"configure_display\""))
+        assertTrue(cfgJson.contains("\"enabled\":true"))
+        assertTrue(cfgJson.contains("\"width\":1920"))
+        assertTrue(cfgJson.contains("\"height\":1080"))
+        assertTrue(cfgJson.contains("\"fps\":60"))
+        assertTrue(cfgJson.contains("\"codec\":\"h264\""))
+        assertTrue(cfgJson.contains("\"bitrate_bps\":20000000"))
+        assertEquals(cfg, NectAdaProto.readControlFrame(ByteArrayInputStream(cfgFramed)))
+
+        val cfgHevc = cfg.copy(enabled = false, codec = VideoCodec.HEVC, bitrateBps = 12_000_000)
+        val cfgHevcFramed = NectAdaProto.encodeControlFrame(cfgHevc)
+        val cfgHevcJson = cfgHevcFramed.copyOfRange(4, cfgHevcFramed.size).decodeToString()
+        assertTrue(cfgHevcJson.contains("\"codec\":\"hevc\""))
+        assertTrue(cfgHevcJson.contains("\"enabled\":false"))
+        assertEquals(cfgHevc, NectAdaProto.readControlFrame(ByteArrayInputStream(cfgHevcFramed)))
+
+        val keyFramed = NectAdaProto.encodeControlFrame(ControlMessage.RequestDisplayKeyframe)
+        val keyJson = keyFramed.copyOfRange(4, keyFramed.size).decodeToString()
+        assertEquals("""{"type":"request_display_keyframe"}""", keyJson)
+        assertEquals(
+            ControlMessage.RequestDisplayKeyframe,
+            NectAdaProto.readControlFrame(ByteArrayInputStream(keyFramed))
+        )
+
+        val setActive = ControlMessage.SetDisplayActive(enabled = true)
+        val activeFramed = NectAdaProto.encodeControlFrame(setActive)
+        val activeJson = activeFramed.copyOfRange(4, activeFramed.size).decodeToString()
+        assertEquals("""{"type":"set_display_active","enabled":true}""", activeJson)
+        assertEquals(setActive, NectAdaProto.readControlFrame(ByteArrayInputStream(activeFramed)))
+
+        val setInactive = ControlMessage.SetDisplayActive(enabled = false)
+        val inactiveFramed = NectAdaProto.encodeControlFrame(setInactive)
+        val inactiveJson = inactiveFramed.copyOfRange(4, inactiveFramed.size).decodeToString()
+        assertEquals("""{"type":"set_display_active","enabled":false}""", inactiveJson)
+        assertEquals(setInactive, NectAdaProto.readControlFrame(ByteArrayInputStream(inactiveFramed)))
+    }
 }

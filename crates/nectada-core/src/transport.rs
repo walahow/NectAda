@@ -15,9 +15,9 @@ use nectada_proto::crypto::{
     DIR_SERVER_TO_CLIENT, GCM_TAG_LEN, P256_UNCOMPRESSED_PUB_LEN, RANDOM_NONCE_LEN,
 };
 use nectada_proto::{
-    encode_control_frame, flags, AuthMode, ControlMessage, MediaHeader, StreamId, VideoFragHeader,
-    MAX_USB_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN, MEDIA_SPEAKER_PORT, MEDIA_UPSTREAM_PORT,
-    MEDIA_VIDEO_USB_PORT, PROTOCOL_VERSION, VIDEO_FRAG_HEADER_LEN,
+    encode_control_frame, flags, AuthMode, ControlMessage, HidEvent, MediaHeader, StreamId,
+    VideoFragHeader, MAX_USB_VIDEO_FRAME_BYTES, MEDIA_HEADER_LEN, MEDIA_SPEAKER_PORT,
+    MEDIA_UPSTREAM_PORT, MEDIA_VIDEO_USB_PORT, PROTOCOL_VERSION, VIDEO_FRAG_HEADER_LEN,
 };
 use parking_lot::Mutex;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -49,6 +49,10 @@ pub enum UpstreamPacket {
     },
     Pong {
         header: MediaHeader,
+    },
+    HidInput {
+        header: MediaHeader,
+        event: HidEvent,
     },
 }
 
@@ -134,6 +138,10 @@ pub fn parse_decrypted_upstream(header: MediaHeader, body: Vec<u8>) -> Option<Up
             })
         }
         StreamId::Pong => Some(UpstreamPacket::Pong { header }),
+        StreamId::HidInput => {
+            let event = HidEvent::decode(&body).ok()?;
+            Some(UpstreamPacket::HidInput { header, event })
+        }
         _ => None,
     }
 }
@@ -223,12 +231,24 @@ pub struct ActiveTransport {
     pub is_usb: bool,
     pub control_tx: mpsc::Sender<ControlMessage>,
     pub media_tx: mpsc::Sender<Vec<u8>>,
+    pub display_tx: Option<mpsc::Sender<Vec<u8>>>,
     pub ping_sent_at: Arc<Mutex<Option<(u32, Instant)>>>,
 }
 
 impl ActiveTransport {
     pub fn is_closed(&self) -> bool {
         self.control_tx.is_closed() || self.media_tx.is_closed()
+    }
+
+    /// Queue a raw display video frame (`[16B MediaHeader(DisplayVideo)][Annex-B AU]`) onto
+    /// the dedicated full-duplex `:49203` TCP video pipe, dropping stale frames on congestion.
+    pub fn send_display_video_raw(&self, packet: Vec<u8>) -> Result<()> {
+        let tx = self
+            .display_tx
+            .as_ref()
+            .context("dedicated USB video pipe (:49203) unavailable for display streaming")?;
+        tx.try_send(packet)
+            .map_err(|e| anyhow::anyhow!("display video queue full or closed: {e}"))
     }
 }
 
@@ -256,6 +276,7 @@ pub struct ConnectedSession {
     pub control_rx: mpsc::Receiver<ControlMessage>,
     pub mic_rx: mpsc::Receiver<(bool, bool, Vec<u8>)>,
     pub video_rx: mpsc::Receiver<(MediaHeader, VideoFragHeader, Vec<u8>)>,
+    pub hid_rx: mpsc::Receiver<HidEvent>,
     pub device_id: String,
     pub device_name: String,
     pub android_api: u32,
@@ -290,6 +311,7 @@ fn dispatch_decrypted_upstream(
     body: &[u8],
     mic_tx: &mpsc::Sender<(bool, bool, Vec<u8>)>,
     vid_tx: &mpsc::Sender<(MediaHeader, VideoFragHeader, Vec<u8>)>,
+    hid_tx: &mpsc::Sender<HidEvent>,
     ping_sent_at: &Mutex<Option<(u32, Instant)>>,
     rtt: &mut RttEstimator,
     rtt_ms_bits: &AtomicU32,
@@ -322,6 +344,11 @@ fn dispatch_decrypted_upstream(
                     rtt_ms_bits.store(rtt.rtt_ms().to_bits(), Ordering::Relaxed);
                     jitter_ms_bits.store(rtt.jitter_ms().to_bits(), Ordering::Relaxed);
                 }
+            }
+        }
+        StreamId::HidInput => {
+            if let Ok(event) = HidEvent::decode(body) {
+                let _ = hid_tx.try_send(event);
             }
         }
         _ => {}
@@ -749,6 +776,7 @@ async fn connect_dual_pipe_tcp(
     let (media_out_tx, mut media_out_rx) = mpsc::channel::<Vec<u8>>(128);
     let (mic_tx, mic_rx) = mpsc::channel::<(bool, bool, Vec<u8>)>(64);
     let (vid_tx, vid_rx) = mpsc::channel::<(MediaHeader, VideoFragHeader, Vec<u8>)>(128);
+    let (hid_tx, hid_rx) = mpsc::channel::<HidEvent>(256);
     let tx_bytes = Arc::new(AtomicU64::new(0));
     let rx_bytes = Arc::new(AtomicU64::new(0));
     let rtt_ms_bits = Arc::new(AtomicU32::new(initial_rtt_ms.max(0.05).to_bits()));
@@ -769,8 +797,10 @@ async fn connect_dual_pipe_tcp(
         disconnect_tx.clone(),
     );
 
-    // Dual-Pipe USB Whole-Frame Video Transport (:49203, 4-byte LE length-prefixed):
-    // Dedicated TCP socket isolates 1080p keyframes from 4 ms Speaker/Mic/PONG audio on :49201.
+    // Dual-Pipe USB Whole-Frame Video Transport (:49203, 4-byte LE length-prefixed, full-duplex):
+    // Dedicated TCP socket isolates Phone -> PC 1080p camera keyframes AND PC -> Phone extended display
+    // video from 4 ms Speaker/Mic/PONG audio on :49201.
+    let mut display_tx_opt: Option<mpsc::Sender<Vec<u8>>> = None;
     let video_addr = SocketAddr::new(target_ip, MEDIA_VIDEO_USB_PORT);
     match connect_tcp_bound(video_addr, local_bind_ip, Duration::from_millis(600)).await {
         Ok(video_stream) => {
@@ -797,7 +827,36 @@ async fn connect_dual_pipe_tcp(
             };
 
             if video_auth_ok {
-                info!("Dedicated USB video pipe connected on {video_addr}");
+                info!("Dedicated full-duplex USB video pipe connected on {video_addr}");
+                let (disp_out_tx, mut disp_out_rx) = mpsc::channel::<Vec<u8>>(3);
+                display_tx_opt = Some(disp_out_tx);
+
+                let v_tx_cipher = Arc::clone(&tx_cipher);
+                let v_tx_counter = Arc::clone(&tx_bytes);
+                tasks.push(tokio::spawn(async move {
+                    let mut framed = Vec::with_capacity(256 * 1024);
+                    while let Some(pkt) = disp_out_rx.recv().await {
+                        if pkt.len() < MEDIA_HEADER_LEN
+                            || pkt.len() + GCM_TAG_LEN > MAX_USB_VIDEO_FRAME_BYTES
+                        {
+                            continue;
+                        }
+                        framed.clear();
+                        framed.extend_from_slice(&[0u8; 4]);
+                        framed.extend_from_slice(&pkt);
+                        let Ok(sealed_len) = v_tx_cipher.seal_in_place_at(&mut framed, 4) else {
+                            continue;
+                        };
+                        let prefix = (sealed_len as u32).to_le_bytes();
+                        framed[0..4].copy_from_slice(&prefix);
+                        if let Err(err) = video_w.write_all(&framed).await {
+                            warn!("USB display video TCP write (:{MEDIA_VIDEO_USB_PORT}) exited: {err}");
+                            break;
+                        }
+                        v_tx_counter.fetch_add(framed.len() as u64, Ordering::Relaxed);
+                    }
+                }));
+
                 let mut video_r = BufReader::with_capacity(256 * 1024, video_r_raw);
                 let mut rx_video_cipher = MediaCipher::new_client(&hs.session_keys);
                 let v_vid_tx = vid_tx.clone();
@@ -805,7 +864,6 @@ async fn connect_dual_pipe_tcp(
                 let v_dropped = Arc::clone(&dropped_video_frags);
                 let v_last_rx = Arc::clone(&last_rx_ms);
                 tasks.push(tokio::spawn(async move {
-                    let _keep_video_w = video_w;
                     let mut video_buf = vec![0u8; 256 * 1024];
                     loop {
                         match read_tcp_video_frame(&mut video_r, &mut video_buf).await {
@@ -898,6 +956,7 @@ async fn connect_dual_pipe_tcp(
                             body,
                             &mic_tx,
                             &vid_tx,
+                            &hid_tx,
                             &rx_ping,
                             &mut rtt,
                             &rx_rtt_bits,
@@ -919,6 +978,7 @@ async fn connect_dual_pipe_tcp(
         is_usb: true,
         control_tx: ctrl_out_tx,
         media_tx: media_out_tx,
+        display_tx: display_tx_opt,
         ping_sent_at,
     });
 
@@ -927,6 +987,7 @@ async fn connect_dual_pipe_tcp(
         control_rx: ctrl_in_rx,
         mic_rx,
         video_rx: vid_rx,
+        hid_rx,
         device_id: hs.device_id,
         device_name: hs.device_name,
         android_api: hs.android_api,
@@ -1027,6 +1088,20 @@ mod tests {
             UpstreamPacket::Pong { header } => assert_eq!(header.seq, 99),
             other => panic!("expected Pong, got {other:?}"),
         }
+
+        let hid_ev = HidEvent::MouseMove { dx: -25, dy: 40 };
+        let hid_pkt = build_media_packet(StreamId::HidInput, 0, 12, 8888, &hid_ev.encode());
+        match parse_upstream_packet(&hid_pkt).unwrap() {
+            UpstreamPacket::HidInput { header, event } => {
+                assert_eq!(header.seq, 12);
+                assert_eq!(event, hid_ev);
+            }
+            other => panic!("expected HidInput, got {other:?}"),
+        }
+
+        // Malformed short HidInput packet returns None cleanly
+        let bad_hid = build_media_packet(StreamId::HidInput, 0, 13, 9999, &[1, 2, 3]);
+        assert!(parse_upstream_packet(&bad_hid).is_none());
     }
 
     #[tokio::test]
@@ -1137,5 +1212,35 @@ mod tests {
         .is_err());
 
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn send_display_video_raw_enforces_bounded_queue_and_unavailable_pipe() {
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(2);
+        let (media_tx, _media_rx) = mpsc::channel(2);
+        let no_pipe = ActiveTransport {
+            is_usb: true,
+            control_tx: ctrl_tx.clone(),
+            media_tx: media_tx.clone(),
+            display_tx: None,
+            ping_sent_at: Arc::new(Mutex::new(None)),
+        };
+        assert!(no_pipe.send_display_video_raw(vec![1, 2, 3]).is_err());
+
+        let (disp_tx, mut disp_rx) = mpsc::channel(3);
+        let with_pipe = ActiveTransport {
+            is_usb: true,
+            control_tx: ctrl_tx,
+            media_tx,
+            display_tx: Some(disp_tx),
+            ping_sent_at: Arc::new(Mutex::new(None)),
+        };
+        for seq in 1..=3u32 {
+            let pkt = build_media_packet(StreamId::DisplayVideo, flags::END_OR_KEYFRAME, seq, 100, &[0, 0, 0, 1, 0x65]);
+            with_pipe.send_display_video_raw(pkt).unwrap();
+        }
+        // 4th frame drops immediately instead of blocking/queuing latency.
+        assert!(with_pipe.send_display_video_raw(vec![0u8; 20]).is_err());
+        assert!(disp_rx.try_recv().is_ok());
     }
 }

@@ -6,10 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nectada_core::{
-    AppSettings, AudioDeviceInfo, CustomDockMacro, DiscoveredDevice, NectAdaEngine, PreviewFrame,
-    TelemetrySnapshot, TrustedDeviceInfo, UpdateCheckResult, UsbTetherStatus,
+    AppSettings, AudioDeviceInfo, CustomDockMacro, DiscoveredDevice, DisplayMonitorInfo,
+    NectAdaEngine, PreviewFrame, TelemetrySnapshot, TrustedDeviceInfo, UpdateCheckResult,
+    UsbTetherStatus, VddStatus,
 };
-use nectada_proto::{CameraLens, LatencyMode, VideoCodec, VideoPreset, CONTROL_PORT};
+use nectada_proto::{
+    CameraLens, DisplayBitratePreset, DisplayResolutionPreset, LatencyMode, VideoCodec,
+    VideoPreset, CONTROL_PORT,
+};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, State};
@@ -339,6 +343,82 @@ async fn set_camera_config(
     let res = state
         .0
         .set_camera_config(enabled, preset, codec, lens, torch, lock_ae_af)
+        .await
+        .map_err(map_err);
+    ui.notify_state_changed();
+    res
+}
+
+#[tauri::command]
+async fn get_vdd_status(state: State<'_, EngineState>) -> Result<VddStatus, String> {
+    let engine = state.0.clone();
+    tokio::task::spawn_blocking(move || engine.get_vdd_status())
+        .await
+        .map_err(|e| format!("VDD status task failed: {e}"))
+}
+
+#[tauri::command]
+async fn list_display_monitors(
+    state: State<'_, EngineState>,
+) -> Result<Vec<DisplayMonitorInfo>, String> {
+    let engine = state.0.clone();
+    tokio::task::spawn_blocking(move || engine.list_display_monitors())
+        .await
+        .map_err(|e| format!("display monitor enumeration task failed: {e}"))
+}
+
+#[tauri::command]
+async fn install_vdd_driver(
+    state: State<'_, EngineState>,
+    ui: State<'_, UiActivityState>,
+) -> Result<VddStatus, String> {
+    let engine = state.0.clone();
+    let status = tokio::task::spawn_blocking(move || engine.install_vdd_driver())
+        .await
+        .map_err(|e| format!("VDD install task failed: {e}"))?
+        .map_err(map_err)?;
+    ui.notify_state_changed();
+    Ok(status)
+}
+
+#[tauri::command]
+async fn uninstall_vdd_driver(
+    state: State<'_, EngineState>,
+    ui: State<'_, UiActivityState>,
+) -> Result<VddStatus, String> {
+    let engine = state.0.clone();
+    let status = tokio::task::spawn_blocking(move || engine.uninstall_vdd_driver())
+        .await
+        .map_err(|e| format!("VDD uninstall task failed: {e}"))?
+        .map_err(map_err)?;
+    ui.notify_state_changed();
+    Ok(status)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn set_display_config(
+    state: State<'_, EngineState>,
+    ui: State<'_, UiActivityState>,
+    enabled: bool,
+    use_virtual_display: bool,
+    monitor_device_name: Option<String>,
+    resolution: DisplayResolutionPreset,
+    fps: u32,
+    bitrate: DisplayBitratePreset,
+    codec: VideoCodec,
+) -> Result<(), String> {
+    let res = state
+        .0
+        .set_display_config(
+            enabled,
+            use_virtual_display,
+            monitor_device_name,
+            resolution,
+            fps,
+            bitrate,
+            codec,
+        )
         .await
         .map_err(map_err);
     ui.notify_state_changed();
@@ -852,6 +932,11 @@ pub fn run() {
             set_speaker_config,
             set_mic_config,
             set_camera_config,
+            get_vdd_status,
+            list_display_monitors,
+            install_vdd_driver,
+            uninstall_vdd_driver,
+            set_display_config,
             set_oled_blackout,
             send_latency_impulse,
             run_mic_test,

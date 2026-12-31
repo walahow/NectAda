@@ -18,6 +18,8 @@ pub const PROTOCOL_VERSION: u16 = 2;
 pub const MAGIC: [u8; 2] = *b"NA";
 pub const MEDIA_HEADER_LEN: usize = 16;
 pub const VIDEO_FRAG_HEADER_LEN: usize = 4;
+pub const HID_PACKET_LEN: usize = 8;
+pub const MAX_INPUT_TEXT_CHARS: usize = 256;
 
 /// Fixed 48 kHz master audio rate (matches Android AAudio native mixer).
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -49,6 +51,8 @@ pub enum ProtoError {
     UnknownStreamId(u8),
     #[error("invalid fragment metadata: idx={idx} count={count}")]
     InvalidFragment { idx: u8, count: u8 },
+    #[error("invalid HID event field: {0}")]
+    InvalidHidEvent(u8),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -59,6 +63,8 @@ pub enum StreamId {
     VideoChunk = 3,
     Ping = 4,
     Pong = 5,
+    HidInput = 6,
+    DisplayVideo = 7,
 }
 
 impl TryFrom<u8> for StreamId {
@@ -71,7 +77,178 @@ impl TryFrom<u8> for StreamId {
             3 => Ok(Self::VideoChunk),
             4 => Ok(Self::Ping),
             5 => Ok(Self::Pong),
+            6 => Ok(Self::HidInput),
+            7 => Ok(Self::DisplayVideo),
             other => Err(ProtoError::UnknownStreamId(other)),
+        }
+    }
+}
+
+/// Mouse buttons supported by NectAda's binary HID input stream (`StreamId::HidInput`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum HidButton {
+    Left = 1,
+    Right = 2,
+    Middle = 3,
+    X1 = 4,
+    X2 = 5,
+}
+
+impl TryFrom<u8> for HidButton {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Left),
+            2 => Ok(Self::Right),
+            3 => Ok(Self::Middle),
+            4 => Ok(Self::X1),
+            5 => Ok(Self::X2),
+            other => Err(ProtoError::InvalidHidEvent(other)),
+        }
+    }
+}
+
+/// Touch contact lifecycle phase for `HidEvent::TouchContact` (native multi-touch injection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TouchPhase {
+    Down = 1,
+    Move = 2,
+    Up = 3,
+    Cancel = 4,
+}
+
+impl TryFrom<u8> for TouchPhase {
+    type Error = ProtoError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Down),
+            2 => Ok(Self::Move),
+            3 => Ok(Self::Up),
+            4 => Ok(Self::Cancel),
+            other => Err(ProtoError::InvalidHidEvent(other)),
+        }
+    }
+}
+
+/// Fixed 8-byte binary HID event carried inside `StreamId::HidInput` media packets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidEvent {
+    MouseMove { dx: i16, dy: i16 },
+    MouseButton { button: HidButton, pressed: bool },
+    MouseWheel { delta_x: i16, delta_y: i16 },
+    KeyEvent { scan: u16, extended: bool, pressed: bool },
+    ReleaseAll,
+    MouseMoveAbs { x_norm: u16, y_norm: u16 },
+    TouchContact {
+        contact_id: u8,
+        phase: TouchPhase,
+        x_norm: u16,
+        y_norm: u16,
+    },
+}
+
+impl HidEvent {
+    pub fn encode(&self) -> [u8; HID_PACKET_LEN] {
+        match *self {
+            Self::MouseMove { dx, dy } => {
+                let [dx_lo, dx_hi] = dx.to_le_bytes();
+                let [dy_lo, dy_hi] = dy.to_le_bytes();
+                [1, 0, dx_lo, dx_hi, dy_lo, dy_hi, 0, 0]
+            }
+            Self::MouseButton { button, pressed } => {
+                [2, button as u8, u8::from(pressed), 0, 0, 0, 0, 0]
+            }
+            Self::MouseWheel { delta_x, delta_y } => {
+                let [dx_lo, dx_hi] = delta_x.to_le_bytes();
+                let [dy_lo, dy_hi] = delta_y.to_le_bytes();
+                [3, 0, dx_lo, dx_hi, dy_lo, dy_hi, 0, 0]
+            }
+            Self::KeyEvent {
+                scan,
+                extended,
+                pressed,
+            } => {
+                let [scan_lo, scan_hi] = scan.to_le_bytes();
+                [4, u8::from(extended), u8::from(pressed), 0, scan_lo, scan_hi, 0, 0]
+            }
+            Self::ReleaseAll => [5, 0, 0, 0, 0, 0, 0, 0],
+            Self::MouseMoveAbs { x_norm, y_norm } => {
+                let [x_lo, x_hi] = x_norm.to_le_bytes();
+                let [y_lo, y_hi] = y_norm.to_le_bytes();
+                [6, 0, x_lo, x_hi, y_lo, y_hi, 0, 0]
+            }
+            Self::TouchContact {
+                contact_id,
+                phase,
+                x_norm,
+                y_norm,
+            } => {
+                let [x_lo, x_hi] = x_norm.to_le_bytes();
+                let [y_lo, y_hi] = y_norm.to_le_bytes();
+                [7, contact_id, phase as u8, 0, x_lo, x_hi, y_lo, y_hi]
+            }
+        }
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() < HID_PACKET_LEN {
+            return Err(ProtoError::TooShort {
+                expected: HID_PACKET_LEN,
+                actual: bytes.len(),
+            });
+        }
+        match bytes[0] {
+            1 => Ok(Self::MouseMove {
+                dx: i16::from_le_bytes([bytes[2], bytes[3]]),
+                dy: i16::from_le_bytes([bytes[4], bytes[5]]),
+            }),
+            2 => {
+                let button = HidButton::try_from(bytes[1])?;
+                let pressed = match bytes[2] {
+                    0 => false,
+                    1 => true,
+                    other => return Err(ProtoError::InvalidHidEvent(other)),
+                };
+                Ok(Self::MouseButton { button, pressed })
+            }
+            3 => Ok(Self::MouseWheel {
+                delta_x: i16::from_le_bytes([bytes[2], bytes[3]]),
+                delta_y: i16::from_le_bytes([bytes[4], bytes[5]]),
+            }),
+            4 => {
+                let extended = match bytes[1] {
+                    0 => false,
+                    1 => true,
+                    other => return Err(ProtoError::InvalidHidEvent(other)),
+                };
+                let pressed = match bytes[2] {
+                    0 => false,
+                    1 => true,
+                    other => return Err(ProtoError::InvalidHidEvent(other)),
+                };
+                let scan = u16::from_le_bytes([bytes[4], bytes[5]]);
+                Ok(Self::KeyEvent {
+                    scan,
+                    extended,
+                    pressed,
+                })
+            }
+            5 => Ok(Self::ReleaseAll),
+            6 => Ok(Self::MouseMoveAbs {
+                x_norm: u16::from_le_bytes([bytes[2], bytes[3]]),
+                y_norm: u16::from_le_bytes([bytes[4], bytes[5]]),
+            }),
+            7 => Ok(Self::TouchContact {
+                contact_id: bytes[1],
+                phase: TouchPhase::try_from(bytes[2])?,
+                x_norm: u16::from_le_bytes([bytes[4], bytes[5]]),
+                y_norm: u16::from_le_bytes([bytes[6], bytes[7]]),
+            }),
+            other => Err(ProtoError::InvalidHidEvent(other)),
         }
     }
 }
@@ -439,6 +616,44 @@ pub enum VideoCodec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DisplayResolutionPreset {
+    Fhd16x9,
+    Hd16x9,
+    Phone20x9,
+    Phone20x9Lite,
+}
+
+impl DisplayResolutionPreset {
+    pub fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Fhd16x9 => (1920, 1080),
+            Self::Hd16x9 => (1280, 720),
+            Self::Phone20x9 => (2400, 1080),
+            Self::Phone20x9Lite => (1600, 720),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayBitratePreset {
+    Lite,
+    Balanced,
+    High,
+}
+
+impl DisplayBitratePreset {
+    pub fn bitrate_bps(self) -> u32 {
+        match self {
+            Self::Lite => 10_000_000,
+            Self::Balanced => 20_000_000,
+            Self::High => 35_000_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CameraLens {
     BackMain,
     BackUltrawide,
@@ -644,6 +859,21 @@ pub enum ControlMessage {
     },
     RunCustomMacro {
         id: String,
+    },
+    InputText {
+        text: String,
+    },
+    ConfigureDisplay {
+        enabled: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        codec: VideoCodec,
+        bitrate_bps: u32,
+    },
+    RequestDisplayKeyframe,
+    SetDisplayActive {
+        enabled: bool,
     },
 }
 
@@ -967,5 +1197,252 @@ mod tests {
                 "slab must reuse pre-allocated capacity across frames"
             );
         }
+    }
+
+    #[test]
+    fn stream_id_hid_input_and_header_roundtrip() {
+        assert_eq!(StreamId::try_from(6), Ok(StreamId::HidInput));
+        assert_eq!(StreamId::HidInput as u8, 6);
+        assert_eq!(StreamId::try_from(7), Ok(StreamId::DisplayVideo));
+        assert_eq!(StreamId::DisplayVideo as u8, 7);
+        assert_eq!(StreamId::try_from(8), Err(ProtoError::UnknownStreamId(8)));
+
+        let hdr = MediaHeader {
+            stream_id: StreamId::HidInput,
+            flags: 0,
+            seq: 42,
+            timestamp_us: 123_456_789,
+        };
+        let bytes = hdr.to_bytes();
+        assert_eq!(bytes[2], 6);
+        assert_eq!(MediaHeader::decode(&bytes), Ok(hdr));
+
+        let disp_hdr = MediaHeader {
+            stream_id: StreamId::DisplayVideo,
+            flags: flags::END_OR_KEYFRAME | flags::VIDEO_HEVC,
+            seq: 101,
+            timestamp_us: 999_888_777,
+        };
+        let disp_bytes = disp_hdr.to_bytes();
+        assert_eq!(disp_bytes[2], 7);
+        assert_eq!(MediaHeader::decode(&disp_bytes), Ok(disp_hdr));
+    }
+
+    #[test]
+    fn hid_event_wire_roundtrip_all_variants() {
+        // 1. MouseMove with negative and positive i16 deltas
+        let mv = HidEvent::MouseMove { dx: -512, dy: 1024 };
+        let mv_bytes = mv.encode();
+        assert_eq!(mv_bytes, [1, 0, 0x00, 0xFE, 0x00, 0x04, 0, 0]);
+        assert_eq!(HidEvent::decode(&mv_bytes), Ok(mv));
+
+        let mv_extremes = HidEvent::MouseMove {
+            dx: i16::MIN,
+            dy: i16::MAX,
+        };
+        assert_eq!(HidEvent::decode(&mv_extremes.encode()), Ok(mv_extremes));
+
+        // 2. MouseButton for all 5 buttons, pressed & released
+        for (idx, button) in [
+            (1u8, HidButton::Left),
+            (2u8, HidButton::Right),
+            (3u8, HidButton::Middle),
+            (4u8, HidButton::X1),
+            (5u8, HidButton::X2),
+        ] {
+            for pressed in [false, true] {
+                let ev = HidEvent::MouseButton { button, pressed };
+                let bytes = ev.encode();
+                assert_eq!(bytes, [2, idx, u8::from(pressed), 0, 0, 0, 0, 0]);
+                assert_eq!(HidEvent::decode(&bytes), Ok(ev));
+            }
+        }
+
+        // 3. MouseWheel with negative vertical and horizontal scroll
+        let wh = HidEvent::MouseWheel {
+            delta_x: -120,
+            delta_y: 240,
+        };
+        let wh_bytes = wh.encode();
+        assert_eq!(wh_bytes, [3, 0, 0x88, 0xFF, 0xF0, 0x00, 0, 0]);
+        assert_eq!(HidEvent::decode(&wh_bytes), Ok(wh));
+
+        // 4. KeyEvent (standard & extended scancodes)
+        let key_std = HidEvent::KeyEvent {
+            scan: 0x1E,
+            extended: false,
+            pressed: true,
+        };
+        assert_eq!(key_std.encode(), [4, 0, 1, 0, 0x1E, 0x00, 0, 0]);
+        assert_eq!(HidEvent::decode(&key_std.encode()), Ok(key_std));
+
+        let key_ext = HidEvent::KeyEvent {
+            scan: 0x48,
+            extended: true,
+            pressed: false,
+        };
+        assert_eq!(key_ext.encode(), [4, 1, 0, 0, 0x48, 0x00, 0, 0]);
+        assert_eq!(HidEvent::decode(&key_ext.encode()), Ok(key_ext));
+
+        // 5. ReleaseAll
+        let rel = HidEvent::ReleaseAll;
+        assert_eq!(rel.encode(), [5, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(HidEvent::decode(&rel.encode()), Ok(rel));
+
+        // 6. MouseMoveAbs
+        let abs = HidEvent::MouseMoveAbs {
+            x_norm: 0x1234,
+            y_norm: 0xABCD,
+        };
+        assert_eq!(abs.encode(), [6, 0, 0x34, 0x12, 0xCD, 0xAB, 0, 0]);
+        assert_eq!(HidEvent::decode(&abs.encode()), Ok(abs));
+
+        let abs_corners = [
+            HidEvent::MouseMoveAbs { x_norm: 0, y_norm: 0 },
+            HidEvent::MouseMoveAbs {
+                x_norm: u16::MAX,
+                y_norm: u16::MAX,
+            },
+        ];
+        for ev in abs_corners {
+            assert_eq!(HidEvent::decode(&ev.encode()), Ok(ev));
+        }
+
+        // 7. TouchContact (all 4 phases)
+        for (phase_byte, phase) in [
+            (1u8, TouchPhase::Down),
+            (2u8, TouchPhase::Move),
+            (3u8, TouchPhase::Up),
+            (4u8, TouchPhase::Cancel),
+        ] {
+            let ev = HidEvent::TouchContact {
+                contact_id: 2,
+                phase,
+                x_norm: 0x1234,
+                y_norm: 0xABCD,
+            };
+            assert_eq!(ev.encode(), [7, 2, phase_byte, 0, 0x34, 0x12, 0xCD, 0xAB]);
+            assert_eq!(HidEvent::decode(&ev.encode()), Ok(ev));
+        }
+        assert_eq!(
+            HidEvent::decode(&[7, 0, 99, 0, 0, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(99))
+        );
+    }
+
+    #[test]
+    fn hid_event_decode_rejects_invalid_packets() {
+        // Too short
+        assert_eq!(
+            HidEvent::decode(&[1, 0, 0, 0, 0, 0, 0]),
+            Err(ProtoError::TooShort {
+                expected: HID_PACKET_LEN,
+                actual: 7,
+            })
+        );
+        // Unknown kind & invalid touch phase
+        assert_eq!(
+            HidEvent::decode(&[0, 0, 0, 0, 0, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(0))
+        );
+        assert_eq!(
+            HidEvent::decode(&[7, 0, 0, 0, 0, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(0))
+        );
+        assert_eq!(
+            HidEvent::decode(&[8, 0, 0, 0, 0, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(8))
+        );
+        // Invalid mouse button
+        assert_eq!(
+            HidEvent::decode(&[2, 0, 1, 0, 0, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(0))
+        );
+        assert_eq!(
+            HidEvent::decode(&[2, 6, 1, 0, 0, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(6))
+        );
+        // Invalid mouse pressed byte
+        assert_eq!(
+            HidEvent::decode(&[2, 1, 2, 0, 0, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(2))
+        );
+        // Invalid key extended flag (non-bit0)
+        assert_eq!(
+            HidEvent::decode(&[4, 2, 1, 0, 0x1E, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(2))
+        );
+        // Invalid key pressed byte
+        assert_eq!(
+            HidEvent::decode(&[4, 1, 3, 0, 0x48, 0, 0, 0]),
+            Err(ProtoError::InvalidHidEvent(3))
+        );
+    }
+
+    #[test]
+    fn control_message_input_text_json_roundtrip() {
+        let msg = ControlMessage::InputText {
+            text: "Hello, NectAda! 🚀\nLine 2\tOK".to_string(),
+        };
+        let framed = encode_control_frame(&msg).unwrap();
+        let json = std::str::from_utf8(&framed[4..]).unwrap();
+        assert!(json.contains(r#""type":"input_text""#));
+        let decoded: ControlMessage = serde_json::from_slice(&framed[4..]).unwrap();
+        assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn display_presets_and_control_messages_roundtrip() {
+        assert_eq!(DisplayResolutionPreset::Fhd16x9.dimensions(), (1920, 1080));
+        assert_eq!(DisplayResolutionPreset::Hd16x9.dimensions(), (1280, 720));
+        assert_eq!(DisplayResolutionPreset::Phone20x9.dimensions(), (2400, 1080));
+        assert_eq!(DisplayResolutionPreset::Phone20x9Lite.dimensions(), (1600, 720));
+
+        assert_eq!(DisplayBitratePreset::Lite.bitrate_bps(), 10_000_000);
+        assert_eq!(DisplayBitratePreset::Balanced.bitrate_bps(), 20_000_000);
+        assert_eq!(DisplayBitratePreset::High.bitrate_bps(), 35_000_000);
+
+        assert_eq!(
+            serde_json::to_string(&DisplayResolutionPreset::Phone20x9Lite).unwrap(),
+            "\"phone20x9_lite\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DisplayBitratePreset::Balanced).unwrap(),
+            "\"balanced\""
+        );
+
+        let cfg = ControlMessage::ConfigureDisplay {
+            enabled: true,
+            width: 2160,
+            height: 1080,
+            fps: 60,
+            codec: VideoCodec::Hevc,
+            bitrate_bps: 20_000_000,
+        };
+        let cfg_framed = encode_control_frame(&cfg).unwrap();
+        let cfg_json = std::str::from_utf8(&cfg_framed[4..]).unwrap();
+        assert!(cfg_json.contains(r#""type":"configure_display""#));
+        assert_eq!(
+            serde_json::from_slice::<ControlMessage>(&cfg_framed[4..]).unwrap(),
+            cfg
+        );
+
+        let kf = ControlMessage::RequestDisplayKeyframe;
+        let kf_framed = encode_control_frame(&kf).unwrap();
+        let kf_json = std::str::from_utf8(&kf_framed[4..]).unwrap();
+        assert!(kf_json.contains(r#""type":"request_display_keyframe""#));
+        assert_eq!(
+            serde_json::from_slice::<ControlMessage>(&kf_framed[4..]).unwrap(),
+            kf
+        );
+
+        let active = ControlMessage::SetDisplayActive { enabled: false };
+        let active_framed = encode_control_frame(&active).unwrap();
+        let active_json = std::str::from_utf8(&active_framed[4..]).unwrap();
+        assert!(active_json.contains(r#""type":"set_display_active""#));
+        assert_eq!(
+            serde_json::from_slice::<ControlMessage>(&active_framed[4..]).unwrap(),
+            active
+        );
     }
 }

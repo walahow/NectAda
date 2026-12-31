@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use nectada_proto::{
-    flags, CameraLens, ClipboardKind, ControlMessage, DockAction, DockMacroButton, LatencyMode,
-    StreamId, VideoCodec, VideoPreset, AUDIO_SAMPLE_RATE, CONTROL_PORT,
+    flags, CameraLens, ClipboardKind, ControlMessage, DisplayBitratePreset, DisplayResolutionPreset,
+    DockAction, DockMacroButton, LatencyMode, StreamId, VideoCodec, VideoPreset, AUDIO_SAMPLE_RATE,
+    CONTROL_PORT,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -21,16 +22,20 @@ use tracing::{info, warn};
 
 pub mod audio;
 pub mod discovery;
+pub mod display;
 pub mod dock;
+pub mod input;
 pub mod settings;
 pub mod transport;
 pub mod trust;
 pub mod usb_tether;
 pub mod video;
 
+pub use display::{DisplayMonitorInfo, MonitorRect, VddStatus};
 pub use dock::UpdateCheckResult;
 pub use settings::{
-    AppSettings, CameraSettings, CustomDockMacro, CustomMacroAction, MicSettings, SpeakerSettings,
+    AppSettings, CameraSettings, CustomDockMacro, CustomMacroAction, DisplaySettings, MicSettings,
+    SpeakerSettings,
 };
 pub use trust::TrustedDeviceInfo;
 pub use usb_tether::{UsbTetherAdapter, UsbTetherStatus};
@@ -114,6 +119,12 @@ pub struct TelemetrySnapshot {
     pub app_version: String,
     pub peer_app_version: Option<String>,
     pub version_mismatch: bool,
+    pub display_active: bool,
+    pub display_fps: f32,
+    pub display_width: u32,
+    pub display_height: u32,
+    pub display_encoder: Option<String>,
+    pub vdd_installed: bool,
 }
 
 /// Lightweight real-time audio meter snapshot for high-frequency UI VU polling.
@@ -162,11 +173,11 @@ struct SessionRuntime {
 /// RAII guard lowering a worker thread (e.g. video decode) to `THREAD_PRIORITY_BELOW_NORMAL`
 /// so it never preempts game render threads or MMCSS audio threads, restoring normal priority on drop.
 #[cfg(windows)]
-struct BelowNormalPriorityGuard(bool);
+pub(crate) struct BelowNormalPriorityGuard(bool);
 
 #[cfg(windows)]
 impl BelowNormalPriorityGuard {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         use windows::Win32::System::Threading::{
             GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
         };
@@ -205,6 +216,12 @@ struct EngineInner {
     mic_cfg: RwLock<MicConfig>,
     mic_cfg_gen: AtomicU64,
     camera_cfg: RwLock<CameraConfig>,
+    display_cfg: RwLock<DisplaySettings>,
+    active_display_rect: Arc<RwLock<Option<MonitorRect>>>,
+    display_stream: Mutex<Option<display::DisplayStreamHandle>>,
+    display_keyframe_req: Arc<AtomicBool>,
+    display_stats: Arc<display::DisplayStreamStats>,
+    vdd_installed: AtomicBool,
     dock_macros: RwLock<Vec<CustomDockMacro>>,
     recent_events: Mutex<VecDeque<String>>,
     run_in_background: AtomicBool,
@@ -224,6 +241,7 @@ struct EngineInner {
     vcam_host: Mutex<Option<video::vcam_host::VirtualCameraHost>>,
     speaker_seq: AtomicU32,
     ping_seq: AtomicU32,
+    display_seq: Arc<AtomicU32>,
     probe_id: AtomicU32,
     dropped_packets: AtomicU64,
     mic_peak_bits: AtomicU32,
@@ -296,8 +314,11 @@ impl NectAdaEngine {
         #[cfg(not(windows))]
         let initial_vcam_registered = false;
 
+        let initial_vdd_installed = display::is_parsec_vdd_installed();
+
         let initial = TelemetrySnapshot {
             vcam_registered: false,
+            vdd_installed: initial_vdd_installed,
             sample_rate: AUDIO_SAMPLE_RATE,
             bit_depth: if saved.speaker.pcm_24bit { 24 } else { 16 },
             mic_test_state: "idle".to_string(),
@@ -323,6 +344,12 @@ impl NectAdaEngine {
                 mic_cfg: RwLock::new(saved.mic),
                 mic_cfg_gen: AtomicU64::new(0),
                 camera_cfg: RwLock::new(saved.camera),
+                display_cfg: RwLock::new(saved.display),
+                active_display_rect: Arc::new(RwLock::new(None)),
+                display_stream: Mutex::new(None),
+                display_keyframe_req: Arc::new(AtomicBool::new(false)),
+                display_stats: Arc::new(display::DisplayStreamStats::default()),
+                vdd_installed: AtomicBool::new(initial_vdd_installed),
                 dock_macros: RwLock::new(saved.dock_macros),
                 recent_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
                 run_in_background: AtomicBool::new(saved.run_in_background),
@@ -342,6 +369,7 @@ impl NectAdaEngine {
                 vcam_host: Mutex::new(None),
                 speaker_seq: AtomicU32::new(1),
                 ping_seq: AtomicU32::new(2),
+                display_seq: Arc::new(AtomicU32::new(1)),
                 probe_id: AtomicU32::new(0),
                 dropped_packets: AtomicU64::new(0),
                 mic_peak_bits: AtomicU32::new(0),
@@ -366,10 +394,196 @@ impl NectAdaEngine {
             speaker: self.inner.speaker_cfg.read().clone(),
             mic: self.inner.mic_cfg.read().clone(),
             camera: self.inner.camera_cfg.read().clone(),
+            display: self.inner.display_cfg.read().clone(),
             run_in_background: self.inner.run_in_background.load(Ordering::Acquire),
             auto_connect_usb_tether: self.inner.auto_connect_usb_tether.load(Ordering::Acquire),
             dock_macros: self.inner.dock_macros.read().clone(),
         }
+    }
+
+    pub fn get_vdd_status(&self) -> VddStatus {
+        let status = display::get_vdd_status();
+        self.inner
+            .vdd_installed
+            .store(status.installed, Ordering::Relaxed);
+        self.inner.telemetry.write().vdd_installed = status.installed;
+        status
+    }
+
+    pub fn list_display_monitors(&self) -> Vec<DisplayMonitorInfo> {
+        display::list_display_monitors()
+    }
+
+    pub fn install_vdd_driver(&self) -> Result<VddStatus> {
+        let status = display::launch_install_vdd_uac()?;
+        self.inner
+            .vdd_installed
+            .store(status.installed, Ordering::Relaxed);
+        self.inner.telemetry.write().vdd_installed = status.installed;
+        Ok(status)
+    }
+
+    pub fn uninstall_vdd_driver(&self) -> Result<VddStatus> {
+        let status = display::launch_uninstall_vdd_uac()?;
+        self.inner
+            .vdd_installed
+            .store(status.installed, Ordering::Relaxed);
+        self.inner.telemetry.write().vdd_installed = status.installed;
+        Ok(status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_display_config(
+        &self,
+        enabled: bool,
+        use_virtual_display: bool,
+        monitor_device_name: Option<String>,
+        resolution: DisplayResolutionPreset,
+        fps: u32,
+        bitrate: DisplayBitratePreset,
+        codec: VideoCodec,
+    ) -> Result<()> {
+        let clean_fps = if fps <= 45 { 30 } else { 60 };
+        let clean_mon = monitor_device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
+        let had_stream = self.inner.display_stream.lock().is_some();
+        // Always stop any previous display stream cleanly first (unplugs old virtual display).
+        self.stop_display_stream_async().await;
+        if had_stream && enabled && use_virtual_display {
+            // Brief settle pause so Windows DWM finishes tearing down the prior virtual output
+            // before Parsec VDD hot-plugs a new output at the updated resolution.
+            tokio::time::sleep(Duration::from_millis(180)).await;
+        }
+
+        {
+            let mut cfg = self.inner.display_cfg.write();
+            cfg.enabled = enabled;
+            cfg.use_virtual_display = use_virtual_display;
+            cfg.monitor_device_name = clean_mon.clone();
+            cfg.resolution = resolution;
+            cfg.fps = clean_fps;
+            cfg.bitrate = bitrate;
+            cfg.codec = codec;
+        }
+        self.persist_settings();
+
+        let (width, height) = resolution.dimensions();
+        let bitrate_bps = bitrate.bitrate_bps();
+
+        let transport_opt = self
+            .inner
+            .active_session
+            .lock()
+            .as_ref()
+            .map(|s| Arc::clone(&s.transport));
+
+        if let Some(tr) = transport_opt {
+            if enabled {
+                if let Err(err) = self
+                    .start_display_stream_for_transport(
+                        Arc::clone(&tr),
+                        display::DisplayStreamConfig {
+                            use_virtual_display,
+                            monitor_device_name: clean_mon,
+                            width,
+                            height,
+                            fps: clean_fps,
+                            bitrate_bps,
+                            codec,
+                        },
+                    )
+                    .await
+                {
+                    self.inner.display_cfg.write().enabled = false;
+                    self.persist_settings();
+                    let _ = tr.send_control(ControlMessage::ConfigureDisplay {
+                        enabled: false,
+                        width,
+                        height,
+                        fps: clean_fps,
+                        codec,
+                        bitrate_bps,
+                    });
+                    return Err(err);
+                }
+                let _ = tr.send_control(ControlMessage::ConfigureDisplay {
+                    enabled: true,
+                    width,
+                    height,
+                    fps: clean_fps,
+                    codec,
+                    bitrate_bps,
+                });
+                // Trigger an IDR refresh once Android receives ConfigureDisplay & reconfigures MediaCodec.
+                self.inner
+                    .display_keyframe_req
+                    .store(true, Ordering::Release);
+            } else {
+                let _ = tr.send_control(ControlMessage::ConfigureDisplay {
+                    enabled: false,
+                    width,
+                    height,
+                    fps: clean_fps,
+                    codec,
+                    bitrate_bps,
+                });
+            }
+        }
+
+        let mut tel = self.inner.telemetry.write();
+        if !enabled || !tel.connected {
+            tel.display_active = false;
+            tel.display_fps = 0.0;
+            tel.display_width = 0;
+            tel.display_height = 0;
+            tel.display_encoder = None;
+        }
+        Ok(())
+    }
+
+    async fn stop_display_stream_async(&self) {
+        let old = self.inner.display_stream.lock().take();
+        if let Some(handle) = old {
+            let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
+        }
+        *self.inner.active_display_rect.write() = None;
+        self.inner.display_stats.reset();
+        self.inner
+            .display_keyframe_req
+            .store(false, Ordering::Release);
+    }
+
+    async fn start_display_stream_for_transport(
+        &self,
+        transport: Arc<ActiveTransport>,
+        cfg: display::DisplayStreamConfig,
+    ) -> Result<()> {
+        let active_rect = Arc::clone(&self.inner.active_display_rect);
+        let kf_req = Arc::clone(&self.inner.display_keyframe_req);
+        let disp_seq = Arc::clone(&self.inner.display_seq);
+        let stats = Arc::clone(&self.inner.display_stats);
+        let handle = tokio::task::spawn_blocking(move || {
+            display::DisplayStreamHandle::start(
+                cfg,
+                transport,
+                active_rect,
+                kf_req,
+                disp_seq,
+                stats,
+            )
+        })
+        .await
+        .context("display stream startup task panicked")??;
+
+        let replaced = self.inner.display_stream.lock().replace(handle);
+        if let Some(old) = replaced {
+            let _ = tokio::task::spawn_blocking(move || old.stop()).await;
+        }
+        Ok(())
     }
 
     pub fn get_dock_macros(&self) -> Vec<CustomDockMacro> {
@@ -765,6 +979,7 @@ impl NectAdaEngine {
         drop(session_guard);
 
         let had_session = old.is_some();
+        self.stop_display_stream_async().await;
         if let Some(rt) = old {
             #[cfg(windows)]
             if let Some(cap) = rt.capture.lock().take() {
@@ -815,6 +1030,11 @@ impl NectAdaEngine {
         tel.usb_tether_local_only = None;
         tel.peer_app_version = None;
         tel.version_mismatch = false;
+        tel.display_active = false;
+        tel.display_fps = 0.0;
+        tel.display_width = 0;
+        tel.display_height = 0;
+        tel.display_encoder = None;
         Ok(())
     }
 
@@ -1456,6 +1676,20 @@ impl NectAdaEngine {
             .load(Ordering::Relaxed)
             .saturating_add(extra_dropped);
         snap.vcam_registered = self.vcam_status();
+        snap.vdd_installed = self.inner.vdd_installed.load(Ordering::Relaxed);
+        if snap.connected {
+            snap.display_active = self.inner.display_stats.active.load(Ordering::Acquire);
+            snap.display_fps = self.inner.display_stats.fps();
+            snap.display_width = self.inner.display_stats.width.load(Ordering::Relaxed);
+            snap.display_height = self.inner.display_stats.height.load(Ordering::Relaxed);
+            snap.display_encoder = self.inner.display_stats.encoder_name.read().clone();
+        } else {
+            snap.display_active = false;
+            snap.display_fps = 0.0;
+            snap.display_width = 0;
+            snap.display_height = 0;
+            snap.display_encoder = None;
+        }
         snap
     }
 
@@ -1540,6 +1774,7 @@ impl NectAdaEngine {
         // and seq=1 on :49202 stay unique to dual-pipe USB auth pings).
         self.inner.speaker_seq.store(1, Ordering::Release);
         self.inner.ping_seq.store(2, Ordering::Release);
+        self.inner.display_seq.store(1, Ordering::Release);
         if cam_cfg.enabled {
             self.ensure_vcam_host();
         }
@@ -1624,6 +1859,50 @@ impl NectAdaEngine {
             macros: wire_macros,
         });
 
+        let disp_cfg = self.inner.display_cfg.read().clone();
+        if disp_cfg.enabled {
+            let (dw, dh) = disp_cfg.resolution.dimensions();
+            let dbps = disp_cfg.bitrate.bitrate_bps();
+            let eng_disp = self.clone();
+            let tr_disp = Arc::clone(&transport);
+            tokio::spawn(async move {
+                match eng_disp
+                    .start_display_stream_for_transport(
+                        Arc::clone(&tr_disp),
+                        display::DisplayStreamConfig {
+                            use_virtual_display: disp_cfg.use_virtual_display,
+                            monitor_device_name: disp_cfg.monitor_device_name,
+                            width: dw,
+                            height: dh,
+                            fps: disp_cfg.fps,
+                            bitrate_bps: dbps,
+                            codec: disp_cfg.codec,
+                        },
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        let _ = tr_disp.send_control(ControlMessage::ConfigureDisplay {
+                            enabled: true,
+                            width: dw,
+                            height: dh,
+                            fps: disp_cfg.fps,
+                            codec: disp_cfg.codec,
+                            bitrate_bps: dbps,
+                        });
+                    }
+                    Err(err) => {
+                        warn!("Auto-start Extended Display on connect failed: {err:#}");
+                        record_event(
+                            &eng_disp.inner,
+                            "WARN",
+                            &format!("Extended Display auto-start failed: {err:#}"),
+                        );
+                    }
+                }
+            });
+        }
+
         let mut tasks = session.tasks;
 
         // 0. Immediate disconnect watcher: whenever :49200 (control) or :49201 (media) TCP
@@ -1651,10 +1930,11 @@ impl NectAdaEngine {
             }
         }));
 
-        // 1. Control receive task (PhoneTelemetry updates + OLED Dock actions)
+        // 1. Control receive task (PhoneTelemetry updates + OLED Dock actions + KB+PAD InputText)
         let inner_ctrl = Arc::clone(&self.inner);
         let engine_ctrl = self.clone();
         let mut ctrl_rx = session.control_rx;
+        let (input_text_tx, mut input_text_rx) = mpsc::channel::<String>(64);
         tasks.push(tokio::spawn(async move {
             while let Some(msg) = ctrl_rx.recv().await {
                 match msg {
@@ -1700,6 +1980,38 @@ impl NectAdaEngine {
                             eng.handle_custom_macro(&id).await;
                         });
                     }
+                    ControlMessage::InputText { text } => {
+                        let _ = input_text_tx.try_send(text);
+                    }
+                    ControlMessage::RequestDisplayKeyframe => {
+                        inner_ctrl
+                            .display_keyframe_req
+                            .store(true, Ordering::Release);
+                    }
+                    ControlMessage::SetDisplayActive { enabled } => {
+                        let eng = engine_ctrl.clone();
+                        tokio::spawn(async move {
+                            let cfg = eng.inner.display_cfg.read().clone();
+                            if let Err(err) = eng
+                                .set_display_config(
+                                    enabled,
+                                    cfg.use_virtual_display,
+                                    cfg.monitor_device_name,
+                                    cfg.resolution,
+                                    cfg.fps,
+                                    cfg.bitrate,
+                                    cfg.codec,
+                                )
+                                .await
+                            {
+                                warn!("Remote SetDisplayActive({enabled}) failed: {err:#}");
+                            } else {
+                                eng.inner
+                                    .remote_settings_revision
+                                    .fetch_add(1, Ordering::AcqRel);
+                            }
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -1708,6 +2020,31 @@ impl NectAdaEngine {
             tokio::spawn(async move {
                 let _ = eng.disconnect_inner(Some(my_gen)).await;
             });
+        }));
+
+        // 1a. Dedicated Keyboard + Touchpad (`KB+PAD`) + Extended Display Touch remote input task.
+        // Owns `RemoteInputState` so dropping or aborting this task on disconnect automatically
+        // invokes `Drop::release_all()` and clears any synthetically held keys/mouse buttons.
+        let mut hid_rx = session.hid_rx;
+        let input_monitor_rect = Arc::clone(&self.inner.active_display_rect);
+        tasks.push(tokio::spawn(async move {
+            let mut state = input::RemoteInputState::with_monitor_rect(input_monitor_rect);
+            loop {
+                tokio::select! {
+                    maybe_hid = hid_rx.recv() => {
+                        match maybe_hid {
+                            Some(ev) => state.handle_event(ev),
+                            None => break,
+                        }
+                    }
+                    maybe_text = input_text_rx.recv() => {
+                        match maybe_text {
+                            Some(text) => state.handle_text(&text),
+                            None => break,
+                        }
+                    }
+                }
+            }
         }));
 
         // 1b. OLED Dock state sync task (NectAda toggles + SMTC Now Playing + live clipboard).
@@ -2569,17 +2906,20 @@ mod tests {
         let (_ctrl_in_tx, ctrl_in_rx) = mpsc::channel(4);
         let (_mic_tx, mic_rx) = mpsc::channel(4);
         let (_vid_tx, vid_rx) = mpsc::channel(4);
+        let (_hid_tx, hid_rx) = mpsc::channel(4);
 
         let session = ConnectedSession {
             transport: Arc::new(ActiveTransport {
                 is_usb: true,
                 control_tx: ctrl_tx,
                 media_tx,
+                display_tx: None,
                 ping_sent_at: Arc::new(Mutex::new(None)),
             }),
             control_rx: ctrl_in_rx,
             mic_rx,
             video_rx: vid_rx,
+            hid_rx,
             device_id: "dev-1".to_string(),
             device_name: "Test Phone".to_string(),
             android_api: 36,
@@ -2665,5 +3005,48 @@ mod tests {
         assert!(report.contains(env!("CARGO_PKG_VERSION")));
         assert!(!report.contains("secretuser"), "report leaked username");
         assert!(report.contains(r"C:\Users\<redacted>\Documents\foo.exe"));
+    }
+
+    #[tokio::test]
+    async fn display_config_persists_sanitized_fps_and_vdd_status_updates_telemetry() {
+        let engine = NectAdaEngine::new();
+        let status = engine.get_vdd_status();
+        assert_eq!(engine.telemetry().vdd_installed, status.installed);
+
+        let prev = engine.get_settings().display;
+        engine
+            .set_display_config(
+                false,
+                true,
+                Some("  ".to_string()),
+                DisplayResolutionPreset::Phone20x9,
+                25,
+                DisplayBitratePreset::High,
+                VideoCodec::Hevc,
+            )
+            .await
+            .unwrap();
+        let updated = engine.get_settings().display;
+        assert!(!updated.enabled);
+        assert!(updated.use_virtual_display);
+        assert_eq!(updated.monitor_device_name, None);
+        assert_eq!(updated.resolution, DisplayResolutionPreset::Phone20x9);
+        assert_eq!(updated.fps, 30);
+        assert_eq!(updated.bitrate, DisplayBitratePreset::High);
+        assert_eq!(updated.codec, VideoCodec::Hevc);
+
+        // Restore previous persisted display settings cleanly.
+        engine
+            .set_display_config(
+                prev.enabled,
+                prev.use_virtual_display,
+                prev.monitor_device_name,
+                prev.resolution,
+                prev.fps,
+                prev.bitrate,
+                prev.codec,
+            )
+            .await
+            .unwrap();
     }
 }

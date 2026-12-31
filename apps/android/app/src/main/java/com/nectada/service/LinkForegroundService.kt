@@ -33,11 +33,14 @@ import com.nectada.net.AndroidTrustStore
 import com.nectada.net.AuthMode
 import com.nectada.net.ControlMessage
 import com.nectada.net.DockAction
+import com.nectada.net.HidButton
+import com.nectada.net.HidEvent
 import com.nectada.net.LatencyMode
 import com.nectada.net.NectAdaCrypto
 import com.nectada.net.NectAdaProto
 import com.nectada.net.NetworkInfo
 import com.nectada.net.StratagemDir
+import com.nectada.net.TouchPhase
 import com.nectada.net.VideoPreset
 import com.nectada.net.defaultDockMacroButtons
 import java.io.BufferedInputStream
@@ -55,8 +58,17 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
+
+typealias DisplayFrameListener = (
+    annexB: ByteArray,
+    length: Int,
+    timestampUs: Long,
+    isKeyframe: Boolean,
+    isHevc: Boolean
+) -> Unit
 
 /**
  * Hardened Protocol v2 background bridge:
@@ -191,7 +203,29 @@ class LinkForegroundService : Service() {
 
     private val micSeq = NectAdaProto.SeqCounter(1L)
     private val videoSeq = NectAdaProto.SeqCounter(1L)
+    private val hidSeq = NectAdaProto.SeqCounter(1L)
     private val videoFrameId = AtomicInteger(0)
+
+    // Pre-allocated HID encode & seal buffers owned exclusively by `hidSendExecutor`
+    private val hidPayloadBuf = ByteArray(NectAdaProto.HID_PACKET_LEN)
+    private val hidSealBuf = ByteArray(
+        NectAdaProto.MEDIA_HEADER_LEN + NectAdaProto.HID_PACKET_LEN + NectAdaCrypto.GCM_TAG_LEN
+    )
+    private val pendingMoveDx = AtomicInteger(0)
+    private val pendingMoveDy = AtomicInteger(0)
+    private val moveFlushScheduled = AtomicBoolean(false)
+    private val pendingAbsMove = AtomicLong(NO_ABS_MOVE)
+    private val absMoveFlushScheduled = AtomicBoolean(false)
+
+    // 1-second RX FPS/Mbps telemetry accumulators for DISPLAY_VIDEO (:49203)
+    private val displayRxFramesWindow = AtomicInteger(0)
+    private val displayRxBytesWindow = AtomicLong(0L)
+    @Volatile
+    private var lastDisplayTelemetryNs: Long = 0L
+    @Volatile
+    private var cachedDisplayRxFps: Float = 0f
+    @Volatile
+    private var cachedDisplayRxMbps: Float = 0f
 
     // Pre-allocated single-buffer USB TCP frame (`[2B u16 len][sealed packet]`) guarded by `usbLock`
     private val usbTxFrameBuf = ByteArray(2 + 65_535)
@@ -239,6 +273,7 @@ class LinkForegroundService : Service() {
     private var micThread: Thread? = null
     private var telemetryScheduler: ScheduledExecutorService? = null
     private var dockSendExecutor: ExecutorService? = null
+    private var hidSendExecutor: ExecutorService? = null
     private var camera: LowLatencyCamera? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -248,6 +283,12 @@ class LinkForegroundService : Service() {
         activeInstance.set(this)
         dockSendExecutor = Executors.newSingleThreadExecutor { r ->
             Thread(r, "nectada-dock-tx").apply { isDaemon = true }
+        }
+        hidSendExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "nectada-hid-tx").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY - 1
+            }
         }
         ensureNotificationChannel(this)
         trustStore = AndroidTrustStore(applicationContext)
@@ -321,6 +362,8 @@ class LinkForegroundService : Service() {
         unregisterTelemetryReceivers()
         dockSendExecutor?.shutdownNow()
         dockSendExecutor = null
+        hidSendExecutor?.shutdownNow()
+        hidSendExecutor = null
         super.onDestroy()
     }
 
@@ -452,6 +495,7 @@ class LinkForegroundService : Service() {
                     customMacros = defaultDockMacroButtons(),
                     customMacrosSynced = false
                 ),
+                display = DisplayUiState(),
                 speakerModeLabel = cachedSpeakerModeLabel,
                 cameraLabel = "1080P30 · OFF",
                 bufferFillMs = 0f,
@@ -478,6 +522,16 @@ class LinkForegroundService : Service() {
         AudioBridge.stopMic()
         AudioBridge.stopSpeaker()
         closeActiveUsb()
+        pendingMoveDx.set(0)
+        pendingMoveDy.set(0)
+        moveFlushScheduled.set(false)
+        pendingAbsMove.set(NO_ABS_MOVE)
+        absMoveFlushScheduled.set(false)
+        displayRxFramesWindow.set(0)
+        displayRxBytesWindow.set(0L)
+        lastDisplayTelemetryNs = 0L
+        cachedDisplayRxFps = 0f
+        cachedDisplayRxMbps = 0f
 
         synchronized(sessionLock) {
             mediaCipher = null
@@ -505,6 +559,7 @@ class LinkForegroundService : Service() {
                     customMacros = defaultDockMacroButtons(),
                     customMacrosSynced = false
                 ),
+                display = DisplayUiState(),
                 speakerModeLabel = cachedSpeakerModeLabel,
                 cameraLabel = "1080P30 · OFF"
             )
@@ -1293,6 +1348,30 @@ class LinkForegroundService : Service() {
                 camera?.requestKeyframe()
             }
 
+            is ControlMessage.ConfigureDisplay -> {
+                if (!msg.enabled) {
+                    displayRxFramesWindow.set(0)
+                    displayRxBytesWindow.set(0L)
+                    lastDisplayTelemetryNs = 0L
+                    cachedDisplayRxFps = 0f
+                    cachedDisplayRxMbps = 0f
+                }
+                LinkStateRepository.update {
+                    it.copy(
+                        display = it.display.copy(
+                            active = msg.enabled,
+                            width = msg.width,
+                            height = msg.height,
+                            fps = msg.fps,
+                            codec = msg.codec,
+                            bitrateBps = msg.bitrateBps,
+                            rxFps = if (msg.enabled) it.display.rxFps else 0f,
+                            rxMbps = if (msg.enabled) it.display.rxMbps else 0f
+                        )
+                    )
+                }
+            }
+
             is ControlMessage.SetOledBlackout -> {
                 LinkStateRepository.setOledBlackout(msg.enabled)
                 pushDockModeTelemetryNow()
@@ -1454,11 +1533,57 @@ class LinkForegroundService : Service() {
     }
 
     private fun handleUsbVideoClient(socket: Socket) {
-        val packetBuf = ByteArray(1024)
-        val rxPlainBuf = ByteArray(1024)
+        Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+        var packetBuf = ByteArray(256 * 1024)
+        var rxPlainBuf = ByteArray(256 * 1024)
         val lenBuf = ByteArray(4)
         val rxHeader = NectAdaCrypto.MutableMediaHeader()
         var installed = false
+
+        fun readGrowingVideoPacket(input: BufferedInputStream): Int {
+            if (!NectAdaProto.readFullyOrEof(input, lenBuf, 0, 4)) return -1
+            val lenLong = NectAdaProto.getU32Le(lenBuf, 0)
+            if (lenLong <= 0L) return 0
+            if (lenLong > NectAdaProto.MAX_USB_VIDEO_FRAME_BYTES.toLong()) {
+                throw IOException("Oversized USB video packet: $lenLong B")
+            }
+            val len = lenLong.toInt()
+            if (len > packetBuf.size) {
+                val grown = minOf(
+                    NectAdaProto.MAX_USB_VIDEO_FRAME_BYTES,
+                    maxOf(len, packetBuf.size * 2)
+                )
+                packetBuf = ByteArray(grown)
+            }
+            val neededPlain = (len - NectAdaProto.MEDIA_HEADER_LEN - NectAdaCrypto.GCM_TAG_LEN)
+                .coerceAtLeast(0)
+            if (neededPlain > rxPlainBuf.size) {
+                val grown = minOf(
+                    NectAdaProto.MAX_USB_VIDEO_FRAME_BYTES,
+                    maxOf(neededPlain, rxPlainBuf.size * 2)
+                )
+                rxPlainBuf = ByteArray(grown)
+            }
+            if (!NectAdaProto.readFullyOrEof(input, packetBuf, 0, len)) return -1
+            return len
+        }
+
+        fun dispatchDisplayVideoIfApplicable(plainLen: Int) {
+            if (plainLen > 0 && rxHeader.streamId == NectAdaProto.StreamId.DISPLAY_VIDEO) {
+                displayRxFramesWindow.incrementAndGet()
+                displayRxBytesWindow.addAndGet(plainLen.toLong())
+                val isKeyframe = (rxHeader.flags and NectAdaProto.Flags.END_OR_KEYFRAME) != 0
+                val isHevc = (rxHeader.flags and NectAdaProto.Flags.VIDEO_HEVC) != 0
+                displayFrameListener?.invoke(
+                    rxPlainBuf,
+                    plainLen,
+                    rxHeader.timestampUs,
+                    isKeyframe,
+                    isHevc
+                )
+            }
+        }
+
         try {
             // Require an active authenticated loopback or USB tether control session!
             val cipher = mediaCipher
@@ -1468,9 +1593,9 @@ class LinkForegroundService : Service() {
 
             socket.tcpNoDelay = true
             socket.sendBufferSize = 512 * 1024
-            socket.receiveBufferSize = 64 * 1024
+            socket.receiveBufferSize = 512 * 1024
             socket.soTimeout = 3_000
-            val input = BufferedInputStream(socket.getInputStream(), 8 * 1024)
+            val input = BufferedInputStream(socket.getInputStream(), 64 * 1024)
             val out = BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
 
             // Authenticate the first 4-byte-prefixed packet under the active session's MediaCipher
@@ -1499,14 +1624,21 @@ class LinkForegroundService : Service() {
 
             LinkStateRepository.update { it.copy(usbVideoDedicated = true) }
             refreshLinkStatus()
-            Log.i(TAG, "Authenticated dedicated USB video pipe (:49203) connected")
+            Log.i(TAG, "Authenticated full-duplex USB video pipe (:49203) connected")
 
-            // Block until peer closes or session tears down (Android -> PC unidirectional video stream).
+            dispatchDisplayVideoIfApplicable(firstPlainLen)
+
+            // Full-duplex receive loop: decrypt PC -> Android DISPLAY_VIDEO frames on :49203
+            // while camera TX shares the outbound direction of the same pipe.
             while (running.get()) {
                 val activeCipher = mediaCipher ?: break
                 if (activeCipher !== cipher) break
-                val n = NectAdaProto.readTcpVideoPacket(input, packetBuf, lenBuf)
+                val n = readGrowingVideoPacket(input)
                 if (n < 0) break
+                if (n < NectAdaProto.MEDIA_HEADER_LEN + NectAdaCrypto.GCM_TAG_LEN) continue
+                val plainLen = activeCipher.openInto(packetBuf, n, rxPlainBuf, 0, rxHeader)
+                if (plainLen <= 0) continue
+                dispatchDisplayVideoIfApplicable(plainLen)
             }
         } catch (e: IOException) {
             if (running.get() && installed) {
@@ -1792,6 +1924,24 @@ class LinkForegroundService : Service() {
         val oled = LinkStateRepository.state.value.oledBlackout
         val localIp = cachedLocalIp
 
+        val nowNs = System.nanoTime()
+        val prevNs = lastDisplayTelemetryNs
+        if (prevNs == 0L) {
+            lastDisplayTelemetryNs = nowNs
+        } else {
+            val elapsedNs = nowNs - prevNs
+            if (elapsedNs >= 950_000_000L) {
+                val frames = displayRxFramesWindow.getAndSet(0)
+                val bytes = displayRxBytesWindow.getAndSet(0L)
+                val elapsedSec = elapsedNs / 1_000_000_000.0
+                cachedDisplayRxFps = (frames / elapsedSec).toFloat()
+                cachedDisplayRxMbps = ((bytes * 8.0) / (elapsedSec * 1_000_000.0)).toFloat()
+                lastDisplayTelemetryNs = nowNs
+            }
+        }
+        val displayRxFps = cachedDisplayRxFps
+        val displayRxMbps = cachedDisplayRxMbps
+
         LinkStateRepository.update {
             it.copy(
                 localIp = localIp,
@@ -1803,7 +1953,12 @@ class LinkForegroundService : Service() {
                 tempC = safeTemp,
                 thermalStatusLabel = cachedThermalLabel,
                 bypassChargingHint = cachedBypassChargingHint,
-                speakerModeLabel = cachedSpeakerModeLabel
+                speakerModeLabel = cachedSpeakerModeLabel,
+                display = if (it.display.active) {
+                    it.display.copy(rxFps = displayRxFps, rxMbps = displayRxMbps)
+                } else {
+                    it.display.copy(rxFps = 0f, rxMbps = 0f)
+                }
             )
         }
 
@@ -1949,6 +2104,146 @@ class LinkForegroundService : Service() {
         }
     }
 
+    private fun enqueueHidMouseMoveInternal(dx: Int, dy: Int) {
+        if (dx == 0 && dy == 0) return
+        val exec = hidSendExecutor ?: return
+        pendingMoveDx.addAndGet(dx)
+        pendingMoveDy.addAndGet(dy)
+        if (moveFlushScheduled.compareAndSet(false, true)) {
+            runCatching { exec.execute { flushPendingMoveOnExecutor() } }
+        }
+    }
+
+    private fun enqueueHidMouseMoveAbsInternal(xNorm: Int, yNorm: Int) {
+        val exec = hidSendExecutor ?: return
+        val x = xNorm.coerceIn(0, 65_535)
+        val y = yNorm.coerceIn(0, 65_535)
+        val packed = ((x.toLong() and 0xFFFFL) shl 16) or (y.toLong() and 0xFFFFL)
+        pendingAbsMove.set(packed)
+        if (absMoveFlushScheduled.compareAndSet(false, true)) {
+            runCatching { exec.execute { flushPendingAbsMoveOnExecutor() } }
+        }
+    }
+
+    private fun enqueueHidDiscreteEventInternal(event: HidEvent) {
+        val exec = hidSendExecutor ?: return
+        runCatching {
+            exec.execute {
+                flushPendingMoveOnExecutor()
+                flushPendingAbsMoveOnExecutor()
+                sendHidEventOnExecutor(event)
+            }
+        }
+    }
+
+    private fun flushPendingAbsMoveOnExecutor() {
+        repeat(2) {
+            absMoveFlushScheduled.set(false)
+            val packed = pendingAbsMove.getAndSet(NO_ABS_MOVE)
+            if (packed != NO_ABS_MOVE) {
+                val x = ((packed ushr 16) and 0xFFFFL).toInt()
+                val y = (packed and 0xFFFFL).toInt()
+                sendHidEventOnExecutor(HidEvent.MouseMoveAbs(xNorm = x, yNorm = y))
+            }
+            if (pendingAbsMove.get() == NO_ABS_MOVE) {
+                return
+            }
+        }
+        if (pendingAbsMove.get() != NO_ABS_MOVE &&
+            absMoveFlushScheduled.compareAndSet(false, true)
+        ) {
+            runCatching { hidSendExecutor?.execute { flushPendingAbsMoveOnExecutor() } }
+        }
+    }
+
+    private fun enqueueRequestDisplayKeyframeInternal() {
+        dockSendExecutor?.execute {
+            if (controlOut != null && ctrlTxCipher != null) {
+                sendEncryptedControlMessage(ControlMessage.RequestDisplayKeyframe)
+            }
+        }
+    }
+
+    private fun enqueueSetDisplayActiveInternal(enabled: Boolean) {
+        dockSendExecutor?.execute {
+            if (controlOut != null && ctrlTxCipher != null) {
+                sendEncryptedControlMessage(ControlMessage.SetDisplayActive(enabled))
+            }
+        }
+    }
+
+    private fun flushPendingMoveOnExecutor() {
+        // Set `moveFlushScheduled = false` before atomically draining deltas so any delta arriving
+        // concurrently triggers a fresh schedule, and re-check once so no final 1-px move strands.
+        repeat(2) {
+            moveFlushScheduled.set(false)
+            val dx = pendingMoveDx.getAndSet(0)
+            val dy = pendingMoveDy.getAndSet(0)
+            if (dx != 0 || dy != 0) {
+                sendHidEventOnExecutor(
+                    HidEvent.MouseMove(
+                        dx = dx.coerceIn(-2048, 2048),
+                        dy = dy.coerceIn(-2048, 2048)
+                    )
+                )
+            }
+            if (pendingMoveDx.get() == 0 && pendingMoveDy.get() == 0) {
+                return
+            }
+        }
+        if ((pendingMoveDx.get() != 0 || pendingMoveDy.get() != 0) &&
+            moveFlushScheduled.compareAndSet(false, true)
+        ) {
+            runCatching { hidSendExecutor?.execute { flushPendingMoveOnExecutor() } }
+        }
+    }
+
+    private fun sendHidEventOnExecutor(event: HidEvent) {
+        val cipher = mediaCipher ?: return
+        if (!isUsbActive()) return
+        event.encodeInto(hidPayloadBuf, 0)
+        val hdr = NectAdaProto.MediaHeader(
+            streamId = NectAdaProto.StreamId.HID_INPUT,
+            flags = 0,
+            seq = hidSeq.next(),
+            timestampUs = System.nanoTime() / 1000L
+        )
+        val sealedLen = cipher.sealInto(
+            hdr,
+            hidPayloadBuf,
+            0,
+            NectAdaProto.HID_PACKET_LEN,
+            hidSealBuf,
+            0
+        )
+        sendUsbMediaPacket(hidSealBuf, sealedLen)
+    }
+
+    private fun enqueueInputTextInternal(text: String) {
+        if (text.isEmpty()) return
+        val exec = dockSendExecutor ?: return
+        val maxChars = NectAdaProto.MAX_INPUT_TEXT_CHARS
+        runCatching {
+            exec.execute {
+                if (controlOut == null || ctrlTxCipher == null) return@execute
+                var start = 0
+                while (start < text.length) {
+                    var end = minOf(start + maxChars, text.length)
+                    if (end < text.length &&
+                        end > start + 1 &&
+                        Character.isHighSurrogate(text[end - 1]) &&
+                        Character.isLowSurrogate(text[end])
+                    ) {
+                        end -= 1
+                    }
+                    val chunk = text.substring(start, end)
+                    sendEncryptedControlMessage(ControlMessage.InputText(chunk))
+                    start = end
+                }
+            }
+        }
+    }
+
     private fun pushDockModeTelemetryNow() {
         dockSendExecutor?.execute {
             if (controlOut != null && ctrlTxCipher != null) {
@@ -1970,6 +2265,17 @@ class LinkForegroundService : Service() {
     companion object {
         private val activeInstance = AtomicReference<LinkForegroundService?>(null)
 
+        @Volatile
+        private var displayFrameListener: DisplayFrameListener? = null
+
+        fun registerDisplayFrameListener(listener: DisplayFrameListener) {
+            displayFrameListener = listener
+        }
+
+        fun unregisterDisplayFrameListener() {
+            displayFrameListener = null
+        }
+
         fun sendDockAction(action: DockAction) {
             activeInstance.get()?.enqueueDockActionInternal(action)
         }
@@ -1986,12 +2292,67 @@ class LinkForegroundService : Service() {
             activeInstance.get()?.pushDockModeTelemetryNow()
         }
 
+        fun sendHidMouseMove(dx: Int, dy: Int) {
+            activeInstance.get()?.enqueueHidMouseMoveInternal(dx, dy)
+        }
+
+        fun sendHidMouseMoveAbs(xNorm: Int, yNorm: Int) {
+            activeInstance.get()?.enqueueHidMouseMoveAbsInternal(xNorm, yNorm)
+        }
+
+        fun sendHidTouchContact(contactId: Int, phase: TouchPhase, xNorm: Int, yNorm: Int) {
+            activeInstance.get()?.enqueueHidDiscreteEventInternal(
+                HidEvent.TouchContact(
+                    contactId = contactId.coerceIn(0, 4),
+                    phase = phase,
+                    xNorm = xNorm.coerceIn(0, 65_535),
+                    yNorm = yNorm.coerceIn(0, 65_535)
+                )
+            )
+        }
+
+        fun sendRequestDisplayKeyframe() {
+            activeInstance.get()?.enqueueRequestDisplayKeyframeInternal()
+        }
+
+        fun sendSetDisplayActive(enabled: Boolean) {
+            activeInstance.get()?.enqueueSetDisplayActiveInternal(enabled)
+        }
+
+        fun sendHidMouseButton(button: HidButton, pressed: Boolean) {
+            activeInstance.get()?.enqueueHidDiscreteEventInternal(
+                HidEvent.MouseButton(button = button, pressed = pressed)
+            )
+        }
+
+        fun sendHidMouseWheel(deltaX: Int, deltaY: Int) {
+            if (deltaX == 0 && deltaY == 0) return
+            activeInstance.get()?.enqueueHidDiscreteEventInternal(
+                HidEvent.MouseWheel(deltaX = deltaX, deltaY = deltaY)
+            )
+        }
+
+        fun sendHidKey(scan: Int, extended: Boolean, pressed: Boolean) {
+            activeInstance.get()?.enqueueHidDiscreteEventInternal(
+                HidEvent.KeyEvent(scan = scan, extended = extended, pressed = pressed)
+            )
+        }
+
+        fun sendHidReleaseAll() {
+            activeInstance.get()?.enqueueHidDiscreteEventInternal(HidEvent.ReleaseAll)
+        }
+
+        fun sendInputText(text: String) {
+            activeInstance.get()?.enqueueInputTextInternal(text)
+        }
+
         private fun normalizeAppVersion(raw: String?): String? {
             val cleaned = raw?.trim()?.trimStart('v', 'V')?.trim()
             return cleaned?.takeIf { it.isNotEmpty() }
         }
 
         private const val TAG = "LinkForegroundService"
+        private const val NO_ABS_MOVE = -1L
         private val EMPTY_BYTES = ByteArray(0)
         const val CHANNEL_ID = "nectada_link_channel"
         private const val NOTIFICATION_ID = 49200

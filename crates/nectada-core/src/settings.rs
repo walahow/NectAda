@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use nectada_proto::{
-    CameraLens, DockMacroAccent, DockMacroButton, LatencyMode, VideoCodec, VideoPreset,
-    MAX_CUSTOM_DOCK_MACROS,
+    CameraLens, DisplayBitratePreset, DisplayResolutionPreset, DockMacroAccent, DockMacroButton,
+    LatencyMode, VideoCodec, VideoPreset, MAX_CUSTOM_DOCK_MACROS,
 };
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -80,6 +80,33 @@ impl Default for CameraSettings {
             lens: CameraLens::Front,
             torch: false,
             lock_ae_af: false,
+        }
+    }
+}
+
+/// Persisted PC -> Phone USB Extended Display (`DISPLAY`) settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplaySettings {
+    pub enabled: bool,
+    pub use_virtual_display: bool,
+    pub monitor_device_name: Option<String>,
+    pub resolution: DisplayResolutionPreset,
+    pub fps: u32,
+    pub bitrate: DisplayBitratePreset,
+    pub codec: VideoCodec,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_virtual_display: true,
+            monitor_device_name: None,
+            resolution: DisplayResolutionPreset::Fhd16x9,
+            fps: 60,
+            bitrate: DisplayBitratePreset::Balanced,
+            codec: VideoCodec::H264,
         }
     }
 }
@@ -274,6 +301,8 @@ pub struct AppSettings {
     pub speaker: SpeakerSettings,
     pub mic: MicSettings,
     pub camera: CameraSettings,
+    #[serde(default)]
+    pub display: DisplaySettings,
     pub run_in_background: bool,
     #[serde(default = "default_true")]
     pub auto_connect_usb_tether: bool,
@@ -287,6 +316,7 @@ impl Default for AppSettings {
             speaker: SpeakerSettings::default(),
             mic: MicSettings::default(),
             camera: CameraSettings::default(),
+            display: DisplaySettings::default(),
             run_in_background: true,
             auto_connect_usb_tether: true,
             dock_macros: default_dock_macros(),
@@ -390,6 +420,14 @@ impl AppSettings {
         } else {
             self.mic.gain = self.mic.gain.clamp(0.0, 16.0);
         }
+        self.display.fps = if self.display.fps <= 45 { 30 } else { 60 };
+        self.display.monitor_device_name = self
+            .display
+            .monitor_device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         self.dock_macros = sanitize_dock_macros(std::mem::take(&mut self.dock_macros));
     }
 }
@@ -480,6 +518,15 @@ mod tests {
                 lens: CameraLens::BackUltrawide,
                 torch: true,
                 lock_ae_af: true,
+            },
+            display: DisplaySettings {
+                enabled: true,
+                use_virtual_display: false,
+                monitor_device_name: Some(r"\\.\DISPLAY2".to_string()),
+                resolution: DisplayResolutionPreset::Phone20x9,
+                fps: 30,
+                bitrate: DisplayBitratePreset::High,
+                codec: VideoCodec::Hevc,
             },
             run_in_background: false,
             auto_connect_usb_tether: false,

@@ -37,6 +37,17 @@ data class DockUiState(
     val customMacrosSynced: Boolean = false
 )
 
+data class DisplayUiState(
+    val active: Boolean = false,
+    val width: Int = 1920,
+    val height: Int = 1080,
+    val fps: Int = 60,
+    val codec: VideoCodec = VideoCodec.H264,
+    val bitrateBps: Int = 20_000_000,
+    val rxFps: Float = 0f,
+    val rxMbps: Float = 0f
+)
+
 data class LinkUiState(
     val appVersion: String = BuildConfig.VERSION_NAME,
     val peerAppVersion: String? = null,
@@ -68,6 +79,7 @@ data class LinkUiState(
     val batteryOptIgnored: Boolean = true,
     val oledBlackout: Boolean = false,
     val dock: DockUiState = DockUiState(),
+    val display: DisplayUiState = DisplayUiState(),
     val lastImpulseProbeId: Long? = null,
     val statusDetail: String = "Ready (USB Tethering Only)"
 ) {

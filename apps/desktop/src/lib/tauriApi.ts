@@ -7,6 +7,10 @@ import type {
   CameraLens,
   CustomDockMacro,
   DiscoveredDevice,
+  DisplayBitratePreset,
+  DisplayConfigState,
+  DisplayMonitorInfo,
+  DisplayResolutionPreset,
   LatencyMode,
   LinkKind,
   PreviewFrame,
@@ -15,6 +19,7 @@ import type {
   TrustedDeviceInfo,
   UpdateCheckResult,
   UsbTetherStatus,
+  VddStatus,
   VideoCodec,
   VideoPreset,
 } from '../types/nectada';
@@ -128,6 +133,14 @@ const mockState = {
   cameraLens: 'front' as CameraLens,
   torch: false,
   lockAeAf: false,
+  displayEnabled: false,
+  displayUseVirtual: true,
+  displayMonitorDeviceName: null as string | null,
+  displayResolution: 'fhd16x9' as DisplayResolutionPreset,
+  displayFps: 60,
+  displayBitrate: 'balanced' as DisplayBitratePreset,
+  displayCodec: 'h264' as VideoCodec,
+  vddInstalled: true,
   runInBackground: true,
   launchOnStartup: false,
   autoConnectUsbTether: true,
@@ -137,6 +150,58 @@ const mockState = {
   probeSeq: 100,
   frameCounter: 0,
 };
+
+function getMockDisplayMonitors(): DisplayMonitorInfo[] {
+  const monitors: DisplayMonitorInfo[] = [
+    {
+      device_name: '\\\\.\\DISPLAY1',
+      friendly_name: 'AOC 24G4 (Primary)',
+      left: 0,
+      top: 0,
+      width: 1920,
+      height: 1080,
+      refresh_hz: 180,
+      is_primary: true,
+      is_virtual: false,
+    },
+  ];
+  if (mockState.vddInstalled) {
+    monitors.push({
+      device_name: '\\\\.\\DISPLAY2',
+      friendly_name: 'Parsec Virtual Display Adapter',
+      left: 1920,
+      top: 0,
+      width: 1920,
+      height: 1080,
+      refresh_hz: 60,
+      is_primary: false,
+      is_virtual: true,
+    });
+  }
+  return monitors;
+}
+
+function getMockVddStatus(): VddStatus {
+  return {
+    installed: mockState.vddInstalled,
+    adapter_name: mockState.vddInstalled ? 'Parsec Virtual Display Adapter' : null,
+    monitors: getMockDisplayMonitors(),
+  };
+}
+
+function resolveDisplayDimensions(preset: DisplayResolutionPreset): { width: number; height: number } {
+  switch (preset) {
+    case 'hd16x9':
+      return { width: 1280, height: 720 };
+    case 'phone20x9':
+      return { width: 2160, height: 1080 };
+    case 'phone20x9_lite':
+      return { width: 1600, height: 720 };
+    case 'fhd16x9':
+    default:
+      return { width: 1920, height: 1080 };
+  }
+}
 
 function getMockUsbTetherStatus(): UsbTetherStatus {
   const localOnly = mockState.tetherGuardInstalled && !mockState.tetherGuardPaused;
@@ -189,6 +254,15 @@ function getMockTelemetry(): TelemetrySnapshot {
   const spkActive = active && mockState.speakerEnabled;
   const micActive = active && mockState.micEnabled;
   const camActive = active && mockState.cameraEnabled;
+  const displayActive = active && mockState.displayEnabled;
+  const displayDims = resolveDisplayDimensions(mockState.displayResolution);
+  const displayKbps = displayActive
+    ? mockState.displayBitrate === 'high'
+      ? 35000
+      : mockState.displayBitrate === 'balanced'
+      ? 20000
+      : 10000
+    : 0;
 
   const camKbps = camActive
     ? mockState.cameraPreset === 'high'
@@ -207,7 +281,7 @@ function getMockTelemetry(): TelemetrySnapshot {
     android_api: active ? 36 : null,
     rtt_ms: active ? Number((baseRtt + Math.sin(t * 1.5) * 0.8).toFixed(1)) : 0,
     jitter_ms: active ? Number(Math.max(0.2, jitter).toFixed(1)) : 0,
-    tx_kbps: spkActive ? (mockState.speakerPcm24 ? 2304 : 1536) : 0,
+    tx_kbps: (spkActive ? (mockState.speakerPcm24 ? 2304 : 1536) : 0) + displayKbps,
     rx_kbps: camKbps + (micActive ? 768 : 0),
     dropped_packets: 0,
     speaker_active: spkActive,
@@ -233,6 +307,12 @@ function getMockTelemetry(): TelemetrySnapshot {
     app_version: APP_VERSION,
     peer_app_version: active ? APP_VERSION : null,
     version_mismatch: false,
+    display_active: displayActive,
+    display_fps: displayActive ? mockState.displayFps : 0,
+    display_width: displayActive ? displayDims.width : 0,
+    display_height: displayActive ? displayDims.height : 0,
+    display_encoder: displayActive ? 'HW VCN' : null,
+    vdd_installed: mockState.vddInstalled,
   };
 }
 
@@ -488,6 +568,57 @@ export async function setCameraConfig(params: {
   mockState.lockAeAf = params.lockAeAf;
 }
 
+export async function getVddStatus(): Promise<VddStatus> {
+  if (isTauriRuntime()) {
+    return invoke<VddStatus>('get_vdd_status');
+  }
+  return getMockVddStatus();
+}
+
+export async function listDisplayMonitors(): Promise<DisplayMonitorInfo[]> {
+  if (isTauriRuntime()) {
+    return invoke<DisplayMonitorInfo[]>('list_display_monitors');
+  }
+  return getMockDisplayMonitors();
+}
+
+export async function installVddDriver(): Promise<VddStatus> {
+  if (isTauriRuntime()) {
+    return invoke<VddStatus>('install_vdd_driver');
+  }
+  mockState.vddInstalled = true;
+  return getMockVddStatus();
+}
+
+export async function uninstallVddDriver(): Promise<VddStatus> {
+  if (isTauriRuntime()) {
+    return invoke<VddStatus>('uninstall_vdd_driver');
+  }
+  mockState.vddInstalled = false;
+  return getMockVddStatus();
+}
+
+export async function setDisplayConfig(cfg: DisplayConfigState): Promise<void> {
+  if (isTauriRuntime()) {
+    return invoke<void>('set_display_config', {
+      enabled: cfg.enabled,
+      useVirtualDisplay: cfg.useVirtualDisplay,
+      monitorDeviceName: cfg.monitorDeviceName,
+      resolution: cfg.resolution,
+      fps: cfg.fps,
+      bitrate: cfg.bitrate,
+      codec: cfg.codec,
+    });
+  }
+  mockState.displayEnabled = cfg.enabled;
+  mockState.displayUseVirtual = cfg.useVirtualDisplay;
+  mockState.displayMonitorDeviceName = cfg.monitorDeviceName;
+  mockState.displayResolution = cfg.resolution;
+  mockState.displayFps = cfg.fps;
+  mockState.displayBitrate = cfg.bitrate;
+  mockState.displayCodec = cfg.codec;
+}
+
 export async function setOledBlackout(enabled: boolean): Promise<void> {
   if (isTauriRuntime()) {
     return invoke<void>('set_oled_blackout', { enabled });
@@ -588,6 +719,15 @@ export async function getAppSettings(): Promise<AppSettings> {
       torch: mockState.torch,
       lock_ae_af: mockState.lockAeAf,
     },
+    display: {
+      enabled: mockState.displayEnabled,
+      use_virtual_display: mockState.displayUseVirtual,
+      monitor_device_name: mockState.displayMonitorDeviceName,
+      resolution: mockState.displayResolution,
+      fps: mockState.displayFps,
+      bitrate: mockState.displayBitrate,
+      codec: mockState.displayCodec,
+    },
     run_in_background: mockState.runInBackground,
     auto_connect_usb_tether: mockState.autoConnectUsbTether,
   };
@@ -617,6 +757,15 @@ export async function getAppSettings(): Promise<AppSettings> {
         torch: boolean;
         lockAeAf: boolean;
       }>;
+      display?: Partial<{
+        enabled: boolean;
+        useVirtualDisplay: boolean;
+        monitorDeviceName: string | null;
+        resolution: DisplayResolutionPreset;
+        fps: number;
+        bitrate: DisplayBitratePreset;
+        codec: VideoCodec;
+      }>;
       runInBackground?: boolean;
       autoConnectUsbTether?: boolean;
     };
@@ -643,6 +792,17 @@ export async function getAppSettings(): Promise<AppSettings> {
         lens: parsed.camera?.lens ?? fallback.camera.lens,
         torch: parsed.camera?.torch ?? fallback.camera.torch,
         lock_ae_af: parsed.camera?.lockAeAf ?? fallback.camera.lock_ae_af,
+      },
+      display: {
+        enabled: parsed.display?.enabled ?? fallback.display!.enabled,
+        use_virtual_display:
+          parsed.display?.useVirtualDisplay ?? fallback.display!.use_virtual_display,
+        monitor_device_name:
+          parsed.display?.monitorDeviceName ?? fallback.display!.monitor_device_name,
+        resolution: parsed.display?.resolution ?? fallback.display!.resolution,
+        fps: parsed.display?.fps ?? fallback.display!.fps,
+        bitrate: parsed.display?.bitrate ?? fallback.display!.bitrate,
+        codec: parsed.display?.codec ?? fallback.display!.codec,
       },
       run_in_background: parsed.runInBackground ?? fallback.run_in_background,
       auto_connect_usb_tether:

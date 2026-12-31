@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -74,7 +75,9 @@ import com.nectada.net.ClipboardKind
 import com.nectada.net.DockAction
 import com.nectada.net.DockMacroAccent
 import com.nectada.net.DockMacroButton
+import com.nectada.net.HidButton
 import com.nectada.net.StratagemDir
+import com.nectada.net.TouchPhase
 import com.nectada.service.DockUiState
 import com.nectada.service.LinkUiState
 import kotlinx.coroutines.delay
@@ -82,9 +85,11 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private enum class DockTab(val label: String) {
-    DECK("DECK"),
-    HD2("HD2")
+private enum class DockTab(val label: String, val subtitle: String) {
+    DECK("DECK", "TOUCH BAR"),
+    HD2("HD2", "STRATAGEMS"),
+    INPUT("KB+PAD", "KEYBOARD + PAD"),
+    DISPLAY("DISPLAY", "EXTENDED SCREEN")
 }
 
 private enum class DockBrightness(val label: String, val screenBrightness: Float) {
@@ -130,6 +135,9 @@ private object DockOledColors {
     val Gold = Color(0xFFC9B269)
     val GoldBorder = Color(0xFF5A4E27)
     val GoldSurface = Color(0xFF141106)
+    val Cyan = Color(0xFF49ADC9)
+    val CyanBorder = Color(0xFF1F4B58)
+    val CyanSurface = Color(0xFF061317)
     val OffDot = Color(0xFF32323A)
 }
 
@@ -151,6 +159,16 @@ fun OledDockOverlay(
     onDockAction: (DockAction) -> Unit,
     onRunStratagem: (List<StratagemDir>, Boolean) -> Unit,
     onRunCustomMacro: (String) -> Unit,
+    onHidMouseMove: (Int, Int) -> Unit,
+    onHidMouseMoveAbs: (Int, Int) -> Unit,
+    onHidTouchContact: (Int, TouchPhase, Int, Int) -> Unit,
+    onHidMouseButton: (HidButton, Boolean) -> Unit,
+    onHidMouseWheel: (Int, Int) -> Unit,
+    onHidKey: (Int, Boolean, Boolean) -> Unit,
+    onHidReleaseAll: () -> Unit,
+    onInputText: (String) -> Unit,
+    onRequestDisplayKeyframe: () -> Unit,
+    onSetDisplayActive: (Boolean) -> Unit,
     onExit: () -> Unit
 ) {
     val context = LocalContext.current
@@ -160,6 +178,10 @@ fun OledDockOverlay(
     var activeTab by remember { mutableStateOf(DockTab.DECK) }
     var deckLayout by remember { mutableStateOf(DockLayoutStore.load(context)) }
     var deckEditing by remember { mutableStateOf(false) }
+    var inputConfig by remember { mutableStateOf(InputPadPrefsStore.load(context)) }
+    var inputEditing by remember { mutableStateOf(false) }
+    var inputImeOpen by remember { mutableStateOf(false) }
+    var inputTuningOpen by remember { mutableStateOf(false) }
     var hd2UseArrows by remember { mutableStateOf(Hd2LoadoutStore.loadUseArrows(context)) }
     var hd2LoadoutIds by remember { mutableStateOf(Hd2LoadoutStore.loadLoadoutIds(context)) }
     val hd2Loadout = remember(hd2LoadoutIds) { Hd2StratagemCatalog.resolveLoadout(hd2LoadoutIds) }
@@ -182,16 +204,35 @@ fun OledDockOverlay(
     var isSoftDimmed by remember { mutableStateOf(false) }
     var isDeepSleeping by remember { mutableStateOf(false) }
 
-    LaunchedEffect(activityTick, sleepTimeout, hd2Editing, deckEditing) {
+    val isLiveDisplayStreaming = activeTab == DockTab.DISPLAY && state.isLinked && state.display.active
+
+    LaunchedEffect(
+        activityTick,
+        sleepTimeout,
+        hd2Editing,
+        deckEditing,
+        inputEditing,
+        inputImeOpen,
+        inputTuningOpen,
+        isLiveDisplayStreaming
+    ) {
         isSoftDimmed = false
         isDeepSleeping = false
-        if (hd2Editing || deckEditing) return@LaunchedEffect
+        if (hd2Editing || deckEditing || inputEditing || inputImeOpen || inputTuningOpen || isLiveDisplayStreaming) {
+            return@LaunchedEffect
+        }
         val totalMs = sleepTimeout.sleepMs ?: return@LaunchedEffect
         val softDimMs = minOf(20_000L, totalMs / 2L)
         delay(softDimMs)
         isSoftDimmed = true
         delay((totalMs - softDimMs).coerceAtLeast(1_000L))
         isDeepSleeping = true
+    }
+
+    LaunchedEffect(isDeepSleeping) {
+        if (isDeepSleeping) {
+            onHidReleaseAll()
+        }
     }
 
     // Subtle 8-point orbital pixel drift (±6 dp every 45 s) while awake to prevent hairline burn-in.
@@ -236,11 +277,47 @@ fun OledDockOverlay(
         label = "dockOledAlpha"
     )
 
-    // Keep brightness synced dynamically with both brightness level and deep sleep state.
-    LaunchedEffect(activity, brightness, isDeepSleeping) {
+    // Keep brightness & refresh rate synced:
+    // - Live Extended Display: normal brightness + 60 Hz (or user Hz)
+    // - KB+PAD mode: dim OLED luminance + user-selected touchpad Hz (60/90/120/MAX) for smooth cursor
+    // - Static Deck/HD2 modes: dim OLED luminance + minimum refresh rate for battery & burn-in safety
+    LaunchedEffect(activity, brightness, isDeepSleeping, isLiveDisplayStreaming, activeTab, inputConfig.touchpadHz) {
         val window = activity?.window ?: return@LaunchedEffect
+        val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity.display ?: view.display
+        } else {
+            @Suppress("DEPRECATION")
+            activity.windowManager.defaultDisplay
+        }
+        val currentMode = display?.mode
+        val supportedModes = display?.supportedModes?.toList()
+        val sameResModes = supportedModes?.filter { mode ->
+            currentMode == null ||
+                (mode.physicalWidth == currentMode.physicalWidth &&
+                    mode.physicalHeight == currentMode.physicalHeight)
+        }
+        val modePool: List<Display.Mode>? = sameResModes?.takeIf { it.isNotEmpty() } ?: supportedModes
+        val targetMode = when {
+            isDeepSleeping -> modePool?.minByOrNull { it.refreshRate }
+            activeTab == DockTab.INPUT -> {
+                when (val hz = inputConfig.touchpadHz) {
+                    TouchpadHzMode.MAX -> modePool?.maxByOrNull { it.refreshRate }
+                    else -> modePool?.minByOrNull { kotlin.math.abs(it.refreshRate - hz.targetHz) }
+                }
+            }
+            isLiveDisplayStreaming -> modePool?.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+            else -> modePool?.minByOrNull { it.refreshRate }
+        }
         window.attributes = window.attributes.apply {
-            screenBrightness = if (isDeepSleeping) 0.01f else brightness.screenBrightness
+            screenBrightness = when {
+                isLiveDisplayStreaming -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                isDeepSleeping -> 0.01f
+                else -> brightness.screenBrightness
+            }
+            if (targetMode != null) {
+                preferredDisplayModeId = targetMode.modeId
+                preferredRefreshRate = targetMode.refreshRate
+            }
         }
     }
 
@@ -324,6 +401,7 @@ fun OledDockOverlay(
         }
 
         onDispose {
+            onHidReleaseAll()
             activity?.requestedOrientation = prevOrientation
             if (window != null) {
                 val controller = WindowCompat.getInsetsController(window, view)
@@ -351,11 +429,18 @@ fun OledDockOverlay(
     }
 
     BackHandler {
-        if (deckEditing) {
+        if (inputImeOpen) {
+            inputImeOpen = false
+        } else if (inputTuningOpen) {
+            inputTuningOpen = false
+        } else if (inputEditing) {
+            inputEditing = false
+        } else if (deckEditing) {
             deckEditing = false
         } else if (hd2Editing) {
             hd2Editing = false
         } else {
+            onHidReleaseAll()
             onExit()
         }
     }
@@ -364,6 +449,26 @@ fun OledDockOverlay(
         val clean = next.sanitized()
         deckLayout = clean
         DockLayoutStore.save(context, clean)
+    }
+
+    fun updateInputConfig(next: InputPadConfig) {
+        val clean = next.sanitized()
+        inputConfig = clean
+        InputPadPrefsStore.save(context, clean)
+    }
+
+    fun selectTab(next: DockTab) {
+        activityTick++
+        view.performNectAdaTapHaptic()
+        if (activeTab == DockTab.INPUT && next != DockTab.INPUT) {
+            onHidReleaseAll()
+        }
+        hd2Editing = false
+        deckEditing = false
+        inputEditing = false
+        inputImeOpen = false
+        inputTuningOpen = false
+        activeTab = next
     }
 
     fun fireAction(action: DockAction) {
@@ -413,139 +518,269 @@ fun OledDockOverlay(
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .displayCutoutPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp)
-                .offset { IntOffset(driftX.dp.roundToPx(), driftY.dp.roundToPx()) }
+                .then(
+                    if (isLiveDisplayStreaming) {
+                        Modifier
+                    } else {
+                        Modifier
+                            .displayCutoutPadding()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .offset { IntOffset(driftX.dp.roundToPx(), driftY.dp.roundToPx()) }
+                    }
+                )
                 .graphicsLayer { alpha = contentAlpha }
         ) {
             val dock = state.dock
 
-            if (activeTab == DockTab.HD2) {
-                Hd2StratagemDeckSection(
-                    state = state,
-                    isLandscape = true,
-                    topBar = {
-                        DockTopBar(
-                            state = state,
-                            clockText = clockText,
-                            activeTab = DockTab.HD2,
-                            brightness = brightness,
-                            sleepTimeout = sleepTimeout,
-                            compact = false,
-                            deckEditing = false,
-                            onEscape = { fireAction(DockAction.KEY_ESCAPE) },
-                            onSelectTab = {
-                                activityTick++
-                                view.performNectAdaTapHaptic()
-                                hd2Editing = false
-                                deckEditing = false
-                                activeTab = it
-                            },
-                            onToggleDeckEdit = null,
-                            onCycleBrightness = {
-                                activityTick++
-                                view.performNectAdaTapHaptic()
-                                brightness = brightness.next()
-                            },
-                            onCycleSleep = {
-                                activityTick++
-                                view.performNectAdaTapHaptic()
-                                sleepTimeout = sleepTimeout.next()
-                            },
-                            onExit = {
-                                view.performNectAdaTapHaptic()
-                                onExit()
+            when (activeTab) {
+                DockTab.HD2 -> {
+                    Hd2StratagemDeckSection(
+                        state = state,
+                        isLandscape = true,
+                        topBar = {
+                            DockTopBar(
+                                state = state,
+                                clockText = clockText,
+                                activeTab = DockTab.HD2,
+                                brightness = brightness,
+                                sleepTimeout = sleepTimeout,
+                                compact = false,
+                                deckEditing = false,
+                                onEscape = { fireAction(DockAction.KEY_ESCAPE) },
+                                onSelectTab = ::selectTab,
+                                onToggleDeckEdit = null,
+                                onCycleBrightness = {
+                                    activityTick++
+                                    view.performNectAdaTapHaptic()
+                                    brightness = brightness.next()
+                                },
+                                onCycleSleep = {
+                                    activityTick++
+                                    view.performNectAdaTapHaptic()
+                                    sleepTimeout = sleepTimeout.next()
+                                },
+                                onExit = {
+                                    view.performNectAdaTapHaptic()
+                                    onHidReleaseAll()
+                                    onExit()
+                                }
+                            )
+                        },
+                        loadout = hd2Loadout,
+                        useArrows = hd2UseArrows,
+                        activeStratagemId = hd2ActiveStratagem?.id,
+                        editing = hd2Editing,
+                        onToggleInputMode = {
+                            activityTick++
+                            view.performNectAdaTapHaptic()
+                            val next = !hd2UseArrows
+                            hd2UseArrows = next
+                            Hd2LoadoutStore.saveUseArrows(context, next)
+                        },
+                        onOpenEditor = {
+                            activityTick++
+                            view.performNectAdaTapHaptic()
+                            hd2Editing = true
+                        },
+                        onCloseEditor = {
+                            activityTick++
+                            view.performNectAdaConfirmHaptic()
+                            hd2Editing = false
+                        },
+                        onSaveLoadoutIds = { ids ->
+                            activityTick++
+                            hd2LoadoutIds = ids
+                            Hd2LoadoutStore.saveLoadoutIds(context, ids)
+                        },
+                        onFireStratagem = { strat ->
+                            activityTick++
+                            if (!state.isLinked) {
+                                view.performNectAdaRejectHaptic()
+                                return@Hd2StratagemDeckSection
                             }
-                        )
-                    },
-                    loadout = hd2Loadout,
-                    useArrows = hd2UseArrows,
-                    activeStratagemId = hd2ActiveStratagem?.id,
-                    editing = hd2Editing,
-                    onToggleInputMode = {
-                        activityTick++
-                        view.performNectAdaTapHaptic()
-                        val next = !hd2UseArrows
-                        hd2UseArrows = next
-                        Hd2LoadoutStore.saveUseArrows(context, next)
-                    },
-                    onOpenEditor = {
-                        activityTick++
-                        view.performNectAdaTapHaptic()
-                        hd2Editing = true
-                    },
-                    onCloseEditor = {
-                        activityTick++
-                        view.performNectAdaConfirmHaptic()
-                        hd2Editing = false
-                    },
-                    onSaveLoadoutIds = { ids ->
-                        activityTick++
-                        hd2LoadoutIds = ids
-                        Hd2LoadoutStore.saveLoadoutIds(context, ids)
-                    },
-                    onFireStratagem = { strat ->
-                        activityTick++
-                        if (!state.isLinked) {
-                            view.performNectAdaRejectHaptic()
-                            return@Hd2StratagemDeckSection
+                            view.performNectAdaConfirmHaptic()
+                            hd2ActiveStratagem = strat
+                            hd2TransmitTick++
+                            onRunStratagem(strat.sequence, hd2UseArrows)
                         }
-                        view.performNectAdaConfirmHaptic()
-                        hd2ActiveStratagem = strat
-                        hd2TransmitTick++
-                        onRunStratagem(strat.sequence, hd2UseArrows)
-                    }
-                )
-            } else {
-                LandscapeDockLayout(
-                    state = state,
-                    dock = dock,
-                    layout = deckLayout,
-                    editing = deckEditing,
-                    clockText = clockText,
-                    activeTab = activeTab,
-                    brightness = brightness,
-                    sleepTimeout = sleepTimeout,
-                    maskClipboard = maskClipboard,
-                    onSelectTab = {
-                        activityTick++
-                        view.performNectAdaTapHaptic()
-                        deckEditing = false
-                        activeTab = it
-                    },
-                    onToggleEditing = {
-                        activityTick++
-                        view.performNectAdaConfirmHaptic()
-                        deckEditing = !deckEditing
-                    },
-                    onUpdateLayout = ::updateDeckLayout,
-                    onResetLayout = {
-                        activityTick++
-                        view.performNectAdaConfirmHaptic()
-                        deckLayout = DockLayoutStore.reset(context)
-                    },
-                    onCycleBrightness = {
-                        activityTick++
-                        view.performNectAdaTapHaptic()
-                        brightness = brightness.next()
-                    },
-                    onCycleSleep = {
-                        activityTick++
-                        view.performNectAdaTapHaptic()
-                        sleepTimeout = sleepTimeout.next()
-                    },
-                    onToggleMaskClipboard = {
-                        activityTick++
-                        view.performNectAdaTapHaptic()
-                        maskClipboard = !maskClipboard
-                    },
-                    onAction = ::fireAction,
-                    onMacroTap = ::fireCustomMacro,
-                    onExit = {
-                        view.performNectAdaTapHaptic()
-                        onExit()
-                    }
-                )
+                    )
+                }
+
+                DockTab.INPUT -> {
+                    InputDockSection(
+                        state = state,
+                        topBar = {
+                            DockTopBar(
+                                state = state,
+                                clockText = clockText,
+                                activeTab = DockTab.INPUT,
+                                brightness = brightness,
+                                sleepTimeout = sleepTimeout,
+                                compact = false,
+                                deckEditing = inputEditing,
+                                onEscape = { fireAction(DockAction.KEY_ESCAPE) },
+                                onSelectTab = ::selectTab,
+                                onToggleDeckEdit = {
+                                    activityTick++
+                                    view.performNectAdaConfirmHaptic()
+                                    inputImeOpen = false
+                                    inputTuningOpen = false
+                                    inputEditing = !inputEditing
+                                },
+                                onCycleBrightness = {
+                                    activityTick++
+                                    view.performNectAdaTapHaptic()
+                                    brightness = brightness.next()
+                                },
+                                onCycleSleep = {
+                                    activityTick++
+                                    view.performNectAdaTapHaptic()
+                                    sleepTimeout = sleepTimeout.next()
+                                },
+                                onExit = {
+                                    view.performNectAdaTapHaptic()
+                                    onHidReleaseAll()
+                                    onExit()
+                                }
+                            )
+                        },
+                        config = inputConfig,
+                        editing = inputEditing,
+                        imeOpen = inputImeOpen,
+                        tuningOpen = inputTuningOpen,
+                        onUpdateConfig = ::updateInputConfig,
+                        onResetLayout = {
+                            inputConfig = InputPadPrefsStore.resetLayout(context, inputConfig)
+                        },
+                        onToggleIme = { open ->
+                            activityTick++
+                            if (open) {
+                                inputEditing = false
+                                inputTuningOpen = false
+                            }
+                            inputImeOpen = open
+                        },
+                        onToggleTuning = {
+                            activityTick++
+                            if (!inputTuningOpen) {
+                                inputEditing = false
+                                inputImeOpen = false
+                            }
+                            inputTuningOpen = !inputTuningOpen
+                        },
+                        onActivity = { activityTick++ },
+                        onHidMouseMove = onHidMouseMove,
+                        onHidMouseButton = onHidMouseButton,
+                        onHidMouseWheel = onHidMouseWheel,
+                        onHidKey = onHidKey,
+                        onHidReleaseAll = onHidReleaseAll,
+                        onInputText = onInputText
+                    )
+                }
+
+                DockTab.DISPLAY -> {
+                    DisplayDockSection(
+                        state = state,
+                        topBar = {
+                            DockTopBar(
+                                state = state,
+                                clockText = clockText,
+                                activeTab = DockTab.DISPLAY,
+                                brightness = brightness,
+                                sleepTimeout = sleepTimeout,
+                                compact = false,
+                                deckEditing = false,
+                                onEscape = { fireAction(DockAction.KEY_ESCAPE) },
+                                onSelectTab = ::selectTab,
+                                onToggleDeckEdit = null,
+                                onCycleBrightness = {
+                                    activityTick++
+                                    view.performNectAdaTapHaptic()
+                                    brightness = brightness.next()
+                                },
+                                onCycleSleep = {
+                                    activityTick++
+                                    view.performNectAdaTapHaptic()
+                                    sleepTimeout = sleepTimeout.next()
+                                },
+                                onExit = {
+                                    view.performNectAdaTapHaptic()
+                                    onHidReleaseAll()
+                                    onExit()
+                                }
+                            )
+                        },
+                        modeDropdown = {
+                            DockModeDropdown(
+                                activeTab = DockTab.DISPLAY,
+                                compactHeight = true,
+                                onSelectTab = ::selectTab
+                            )
+                        },
+                        inputConfig = inputConfig,
+                        onHidMouseMove = onHidMouseMove,
+                        onHidMouseMoveAbs = onHidMouseMoveAbs,
+                        onHidTouchContact = onHidTouchContact,
+                        onHidMouseButton = onHidMouseButton,
+                        onHidMouseWheel = onHidMouseWheel,
+                        onHidReleaseAll = onHidReleaseAll,
+                        onRequestKeyframe = onRequestDisplayKeyframe,
+                        onSetDisplayActive = onSetDisplayActive,
+                        onExit = {
+                            view.performNectAdaTapHaptic()
+                            onHidReleaseAll()
+                            onExit()
+                        }
+                    )
+                }
+
+                DockTab.DECK -> {
+                    LandscapeDockLayout(
+                        state = state,
+                        dock = dock,
+                        layout = deckLayout,
+                        editing = deckEditing,
+                        clockText = clockText,
+                        activeTab = activeTab,
+                        brightness = brightness,
+                        sleepTimeout = sleepTimeout,
+                        maskClipboard = maskClipboard,
+                        onSelectTab = ::selectTab,
+                        onToggleEditing = {
+                            activityTick++
+                            view.performNectAdaConfirmHaptic()
+                            deckEditing = !deckEditing
+                        },
+                        onUpdateLayout = ::updateDeckLayout,
+                        onResetLayout = {
+                            activityTick++
+                            view.performNectAdaConfirmHaptic()
+                            deckLayout = DockLayoutStore.reset(context)
+                        },
+                        onCycleBrightness = {
+                            activityTick++
+                            view.performNectAdaTapHaptic()
+                            brightness = brightness.next()
+                        },
+                        onCycleSleep = {
+                            activityTick++
+                            view.performNectAdaTapHaptic()
+                            sleepTimeout = sleepTimeout.next()
+                        },
+                        onToggleMaskClipboard = {
+                            activityTick++
+                            view.performNectAdaTapHaptic()
+                            maskClipboard = !maskClipboard
+                        },
+                        onAction = ::fireAction,
+                        onMacroTap = ::fireCustomMacro,
+                        onExit = {
+                            view.performNectAdaTapHaptic()
+                            onHidReleaseAll()
+                            onExit()
+                        }
+                    )
+                }
             }
         }
 
@@ -1558,18 +1793,10 @@ private fun DockTopBar(
                 )
             }
 
-            MiniDockButton(
-                label = "DECK",
-                enabled = true,
-                selected = activeTab == DockTab.DECK,
-                onClick = { onSelectTab(DockTab.DECK) }
-            )
-            MiniDockButton(
-                label = "HD2",
-                enabled = true,
-                selected = activeTab == DockTab.HD2,
-                accentGold = activeTab == DockTab.HD2,
-                onClick = { onSelectTab(DockTab.HD2) }
+            DockModeDropdown(
+                activeTab = activeTab,
+                compactHeight = compact,
+                onSelectTab = onSelectTab
             )
 
             if (!compact || !deckEditing) {
@@ -1609,7 +1836,7 @@ private fun DockTopBar(
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (activeTab == DockTab.DECK && onToggleDeckEdit != null) {
+            if ((activeTab == DockTab.DECK || activeTab == DockTab.INPUT) && onToggleDeckEdit != null) {
                 MiniDockButton(
                     label = if (deckEditing) "DONE" else "EDIT",
                     enabled = true,
@@ -2060,6 +2287,127 @@ private fun DockKeyTile(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockModeDropdown(
+    activeTab: DockTab,
+    compactHeight: Boolean,
+    onSelectTab: (DockTab) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    val activeAccent = when (activeTab) {
+        DockTab.DECK -> DockOledColors.LiveGreen
+        DockTab.HD2 -> DockOledColors.Gold
+        DockTab.INPUT -> DockOledColors.Cyan
+        DockTab.DISPLAY -> DockOledColors.InkStrong
+    }
+    val activeBorder = when (activeTab) {
+        DockTab.DECK -> DockOledColors.BorderLive
+        DockTab.HD2 -> DockOledColors.GoldBorder
+        DockTab.INPUT -> DockOledColors.CyanBorder
+        DockTab.DISPLAY -> DockOledColors.BorderPressed
+    }
+    val activeSurface = when (activeTab) {
+        DockTab.DECK -> DockOledColors.SurfaceLive
+        DockTab.HD2 -> DockOledColors.GoldSurface
+        DockTab.INPUT -> DockOledColors.CyanSurface
+        DockTab.DISPLAY -> DockOledColors.SurfacePressed
+    }
+
+    Box {
+        Row(
+            modifier = Modifier
+                .border(if (expanded) 1.5.dp else 1.dp, if (expanded) activeAccent else activeBorder)
+                .background(activeSurface)
+                .clickable { expanded = !expanded }
+                .padding(
+                    horizontal = if (compactHeight) 8.dp else 10.dp,
+                    vertical = if (compactHeight) 3.dp else 6.dp
+                ),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .background(activeAccent)
+            )
+            Text(
+                text = "${activeTab.label} ▾",
+                color = activeAccent,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = if (compactHeight) 8.sp else 9.sp,
+                letterSpacing = 0.8.sp,
+                maxLines = 1
+            )
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = DockOledColors.Canvas,
+            modifier = Modifier
+                .border(1.dp, DockOledColors.BorderPressed)
+                .background(DockOledColors.Canvas)
+        ) {
+            DockTab.entries.forEach { tab ->
+                val isSelected = tab == activeTab
+                val tabAccent = when (tab) {
+                    DockTab.DECK -> DockOledColors.LiveGreen
+                    DockTab.HD2 -> DockOledColors.Gold
+                    DockTab.INPUT -> DockOledColors.Cyan
+                    DockTab.DISPLAY -> DockOledColors.InkStrong
+                }
+                val tabSurface = when (tab) {
+                    DockTab.DECK -> DockOledColors.SurfaceLive
+                    DockTab.HD2 -> DockOledColors.GoldSurface
+                    DockTab.INPUT -> DockOledColors.CyanSurface
+                    DockTab.DISPLAY -> DockOledColors.SurfacePressed
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(if (isSelected) tabSurface else DockOledColors.Canvas)
+                        .clickable {
+                            expanded = false
+                            if (tab != activeTab) {
+                                onSelectTab(tab)
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(if (isSelected) tabAccent else DockOledColors.OffDot)
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(
+                            text = tab.label,
+                            color = if (isSelected) tabAccent else DockOledColors.InkStrong,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            letterSpacing = 0.9.sp
+                        )
+                        Text(
+                            text = tab.subtitle,
+                            color = DockOledColors.InkMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 8.sp,
+                            letterSpacing = 0.6.sp
+                        )
+                    }
+                }
             }
         }
     }

@@ -3,6 +3,26 @@ export type VideoPreset = 'high' | 'balanced' | 'lite';
 export type VideoCodec = 'h264' | 'hevc';
 export type CameraLens = 'back_main' | 'back_ultrawide' | 'front';
 export type LinkKind = 'usb_tether';
+export type DisplayResolutionPreset = 'fhd16x9' | 'hd16x9' | 'phone20x9' | 'phone20x9_lite';
+export type DisplayBitratePreset = 'lite' | 'balanced' | 'high';
+
+export interface DisplayMonitorInfo {
+  device_name: string;
+  friendly_name: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  refresh_hz: number;
+  is_primary: boolean;
+  is_virtual: boolean;
+}
+
+export interface VddStatus {
+  installed: boolean;
+  adapter_name: string | null;
+  monitors: DisplayMonitorInfo[];
+}
 
 export interface AudioDeviceInfo {
   id: string;
@@ -77,6 +97,12 @@ export interface TelemetrySnapshot {
   app_version: string;
   peer_app_version: string | null;
   version_mismatch: boolean;
+  display_active?: boolean;
+  display_fps?: number;
+  display_width?: number;
+  display_height?: number;
+  display_encoder?: string | null;
+  vdd_installed?: boolean;
 }
 
 export type DockMacroAccent = 'neutral' | 'live' | 'amber' | 'gold';
@@ -152,6 +178,16 @@ export interface CameraConfigState {
   lockAeAf: boolean;
 }
 
+export interface DisplayConfigState {
+  enabled: boolean;
+  useVirtualDisplay: boolean;
+  monitorDeviceName: string | null;
+  resolution: DisplayResolutionPreset;
+  fps: number;
+  bitrate: DisplayBitratePreset;
+  codec: VideoCodec;
+}
+
 export interface SystemSettingsState {
   runInBackground: boolean;
   launchOnStartup: boolean;
@@ -182,10 +218,21 @@ export interface AppCameraSettings {
   lock_ae_af: boolean;
 }
 
+export interface AppDisplaySettings {
+  enabled: boolean;
+  use_virtual_display: boolean;
+  monitor_device_name: string | null;
+  resolution: DisplayResolutionPreset;
+  fps: number;
+  bitrate: DisplayBitratePreset;
+  codec: VideoCodec;
+}
+
 export interface AppSettings {
   speaker: AppSpeakerSettings;
   mic: AppMicSettings;
   camera: AppCameraSettings;
+  display?: AppDisplaySettings;
   run_in_background: boolean;
   auto_connect_usb_tether: boolean;
 }

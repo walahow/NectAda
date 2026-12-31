@@ -71,6 +71,36 @@ class MainActivity : ComponentActivity() {
                         onRunCustomMacro = { macroId ->
                             LinkForegroundService.sendRunCustomMacro(macroId)
                         },
+                        onHidMouseMove = { dx, dy ->
+                            LinkForegroundService.sendHidMouseMove(dx, dy)
+                        },
+                        onHidMouseMoveAbs = { xNorm, yNorm ->
+                            LinkForegroundService.sendHidMouseMoveAbs(xNorm, yNorm)
+                        },
+                        onHidTouchContact = { contactId, phase, xNorm, yNorm ->
+                            LinkForegroundService.sendHidTouchContact(contactId, phase, xNorm, yNorm)
+                        },
+                        onHidMouseButton = { button, pressed ->
+                            LinkForegroundService.sendHidMouseButton(button, pressed)
+                        },
+                        onHidMouseWheel = { deltaX, deltaY ->
+                            LinkForegroundService.sendHidMouseWheel(deltaX, deltaY)
+                        },
+                        onHidKey = { scan, extended, pressed ->
+                            LinkForegroundService.sendHidKey(scan, extended, pressed)
+                        },
+                        onHidReleaseAll = {
+                            LinkForegroundService.sendHidReleaseAll()
+                        },
+                        onInputText = { text ->
+                            LinkForegroundService.sendInputText(text)
+                        },
+                        onRequestDisplayKeyframe = {
+                            LinkForegroundService.sendRequestDisplayKeyframe()
+                        },
+                        onSetDisplayActive = { enabled ->
+                            LinkForegroundService.sendSetDisplayActive(enabled)
+                        },
                         onExit = {
                             LinkStateRepository.setOledBlackout(false)
                             LinkForegroundService.notifyDockModeChanged()

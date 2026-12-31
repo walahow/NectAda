@@ -351,7 +351,7 @@ object NectAdaCrypto {
         private val rxLock = Any()
         private var rxCipher: Cipher = Cipher.getInstance("AES/GCM/NoPadding")
         private val rxNonce = ByteArray(NONCE_LEN)
-        private val replayWindows = Array(6) { ReplayWindow() }
+        private val replayWindows = Array(8) { ReplayWindow() }
 
         private fun fillMediaNonce(dst: ByteArray, direction: Byte, streamId: Int, seq: Long) {
             NectAdaProto.putU32Le(dst, 0, sessionId)

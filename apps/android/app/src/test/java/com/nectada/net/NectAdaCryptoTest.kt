@@ -308,4 +308,121 @@ class NectAdaCryptoTest {
             assertEquals(NectAdaProto.StreamId.VIDEO_CHUNK, outHdr.streamId)
         }
     }
+
+    @Test
+    fun hidInputStreamSealIntoOpenIntoAndIsolatedReplayWindow() {
+        val keys = NectAdaCrypto.SessionKeys.derive(
+            ByteArray(32) { 0x61 },
+            ByteArray(32) { 0x62 },
+            ByteArray(32) { 0x63 }
+        )
+        // Android (server) sends HID_INPUT -> PC (client) receives & opens
+        val server = NectAdaCrypto.MediaCipher.newServer(keys)
+        val client = NectAdaCrypto.MediaCipher.newClient(keys)
+
+        val event = HidEvent.MouseMove(dx = -24, dy = 18)
+        val payload = ByteArray(NectAdaProto.HID_PACKET_LEN)
+        event.encodeInto(payload, 0)
+
+        val sealed = ByteArray(
+            NectAdaProto.MEDIA_HEADER_LEN + NectAdaProto.HID_PACKET_LEN + NectAdaCrypto.GCM_TAG_LEN
+        )
+        val hidHdr = NectAdaProto.MediaHeader(
+            streamId = NectAdaProto.StreamId.HID_INPUT,
+            flags = 0,
+            seq = 1L,
+            timestampUs = 99_000L
+        )
+        val sealedLen = server.sealInto(hidHdr, payload, 0, NectAdaProto.HID_PACKET_LEN, sealed, 0)
+        assertEquals(40, sealedLen)
+
+        val plainOut = ByteArray(32)
+        val outHdr = NectAdaCrypto.MutableMediaHeader()
+        val openedLen = client.openInto(sealed, sealedLen, plainOut, 0, outHdr)
+        assertEquals(NectAdaProto.HID_PACKET_LEN, openedLen)
+        assertEquals(NectAdaProto.StreamId.HID_INPUT, outHdr.streamId)
+        assertEquals(1L, outHdr.seq)
+        assertEquals(event, HidEvent.decode(plainOut, 0, openedLen))
+
+        // Replay of the exact HID_INPUT packet must be rejected
+        assertEquals(-1, client.openInto(sealed, sealedLen, plainOut, 0, outHdr))
+
+        // Replay window for HID_INPUT (6) must be independent from PONG (5):
+        // receiving PONG with the same seq=1L must succeed.
+        val pongHdr = NectAdaProto.MediaHeader(
+            streamId = NectAdaProto.StreamId.PONG,
+            flags = 0,
+            seq = 1L,
+            timestampUs = 100_000L
+        )
+        val pongSealed = ByteArray(NectAdaProto.MEDIA_HEADER_LEN + NectAdaCrypto.GCM_TAG_LEN)
+        val pongLen = server.sealInto(pongHdr, ByteArray(0), 0, 0, pongSealed, 0)
+        assertEquals(0, client.openInto(pongSealed, pongLen, plainOut, 0, outHdr))
+        assertEquals(NectAdaProto.StreamId.PONG, outHdr.streamId)
+        assertEquals(1L, outHdr.seq)
+    }
+
+    @Test
+    fun displayVideoStreamSealIntoOpenIntoAndIsolatedReplayWindow() {
+        val keys = NectAdaCrypto.SessionKeys.derive(
+            ByteArray(32) { 0x71 },
+            ByteArray(32) { 0x72 },
+            ByteArray(32) { 0x73 }
+        )
+        // PC (client) sends DISPLAY_VIDEO -> Android (server) receives & opens
+        val client = NectAdaCrypto.MediaCipher.newClient(keys)
+        val server = NectAdaCrypto.MediaCipher.newServer(keys)
+
+        val annexB = ByteArray(16_384) { idx ->
+            when (idx) {
+                0, 1, 2 -> 0x00
+                3 -> 0x01
+                4 -> 0x65 // H.264 IDR slice NAL header
+                else -> ((idx * 31) and 0xFF).toByte()
+            }
+        }
+        val sealed = ByteArray(
+            NectAdaProto.MEDIA_HEADER_LEN + annexB.size + NectAdaCrypto.GCM_TAG_LEN
+        )
+        val displayHdr = NectAdaProto.MediaHeader(
+            streamId = NectAdaProto.StreamId.DISPLAY_VIDEO,
+            flags = NectAdaProto.Flags.END_OR_KEYFRAME,
+            seq = 1L,
+            timestampUs = 500_000L
+        )
+        val sealedLen = client.sealInto(displayHdr, annexB, 0, annexB.size, sealed, 0)
+        assertEquals(NectAdaProto.MEDIA_HEADER_LEN + annexB.size + NectAdaCrypto.GCM_TAG_LEN, sealedLen)
+        assertEquals(7.toByte(), sealed[2])
+
+        val plainOut = ByteArray(annexB.size + 64)
+        val outHdr = NectAdaCrypto.MutableMediaHeader()
+        val openedLen = server.openInto(sealed, sealedLen, plainOut, 0, outHdr)
+        assertEquals(annexB.size, openedLen)
+        assertEquals(NectAdaProto.StreamId.DISPLAY_VIDEO, outHdr.streamId)
+        assertEquals(NectAdaProto.Flags.END_OR_KEYFRAME, outHdr.flags)
+        assertEquals(1L, outHdr.seq)
+        assertEquals(500_000L, outHdr.timestampUs)
+        assertArrayEquals(annexB, plainOut.copyOf(openedLen))
+
+        // Exact replay of DISPLAY_VIDEO packet must be rejected
+        assertEquals(-1, server.openInto(sealed, sealedLen, plainOut, 0, outHdr))
+
+        // Replay window for DISPLAY_VIDEO (7) must be isolated from HID_INPUT (6) and SPEAKER_PCM (1):
+        // receiving HID_INPUT with the same seq=1L must succeed.
+        val hidPayload = HidEvent.MouseMoveAbs(xNorm = 32_767, yNorm = 16_384).toBytes()
+        val hidHdr = NectAdaProto.MediaHeader(
+            streamId = NectAdaProto.StreamId.HID_INPUT,
+            flags = 0,
+            seq = 1L,
+            timestampUs = 501_000L
+        )
+        val hidSealed = ByteArray(
+            NectAdaProto.MEDIA_HEADER_LEN + hidPayload.size + NectAdaCrypto.GCM_TAG_LEN
+        )
+        val hidLen = client.sealInto(hidHdr, hidPayload, 0, hidPayload.size, hidSealed, 0)
+        val openedHidLen = server.openInto(hidSealed, hidLen, plainOut, 0, outHdr)
+        assertEquals(NectAdaProto.HID_PACKET_LEN, openedHidLen)
+        assertEquals(NectAdaProto.StreamId.HID_INPUT, outHdr.streamId)
+        assertEquals(1L, outHdr.seq)
+    }
 }

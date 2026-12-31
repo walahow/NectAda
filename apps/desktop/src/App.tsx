@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { AudioPanel } from './components/AudioPanel';
 import { CameraPanel } from './components/CameraPanel';
+import { DisplayPanel } from './components/DisplayPanel';
 import { LinkPanel } from './components/LinkPanel';
 import { MacroEditorModal } from './components/MacroEditorModal';
 import { TelemetryStrip } from './components/TelemetryStrip';
@@ -17,15 +18,19 @@ import {
   getLaunchOnStartup,
   getTelemetry,
   getUsbTetherStatus,
+  getVddStatus,
   hideToTray,
   installTetherGuard,
+  installVddDriver,
   isTauriRuntime,
+  listDisplayMonitors,
   listPlaybackDevices,
   listTrustedDevices,
   listVbcableSinks,
   runMicTest,
   setAutoConnectUsbTether,
   setCameraConfig,
+  setDisplayConfig,
   setLaunchOnStartup,
   setMicConfig,
   setOledBlackout,
@@ -36,18 +41,21 @@ import {
   subscribeTelemetry,
   subscribeUsbTetherStatus,
   uninstallTetherGuard,
+  uninstallVddDriver,
 } from './lib/tauriApi';
 import type {
   AppSettings,
   AudioDeviceInfo,
   CameraConfigState,
   DiscoveredDevice,
+  DisplayConfigState,
   MicConfigState,
   SpeakerConfigState,
   SystemSettingsState,
   TelemetrySnapshot,
   TrustedDeviceInfo,
   UsbTetherStatus,
+  VddStatus,
 } from './types/nectada';
 
 const GAIN_IPC_THROTTLE_MS = 50;
@@ -99,12 +107,19 @@ const INITIAL_USB_TETHER_STATUS: UsbTetherStatus = {
   adapters: [],
 };
 
+const INITIAL_VDD_STATUS: VddStatus = {
+  installed: false,
+  adapter_name: null,
+  monitors: [],
+};
+
 const SETTINGS_STORAGE_KEY = 'nectada.settings.v1';
 
 interface SavedSettings {
   speaker: SpeakerConfigState;
   mic: MicConfigState;
   camera: CameraConfigState;
+  display: DisplayConfigState;
   runInBackground: boolean;
   autoConnectUsbTether: boolean;
 }
@@ -134,11 +149,22 @@ const DEFAULT_CAMERA: CameraConfigState = {
   lockAeAf: false,
 };
 
+const DEFAULT_DISPLAY: DisplayConfigState = {
+  enabled: false,
+  useVirtualDisplay: true,
+  monitorDeviceName: null,
+  resolution: 'fhd16x9',
+  fps: 60,
+  bitrate: 'balanced',
+  codec: 'h264',
+};
+
 function defaultSavedSettings(): SavedSettings {
   return {
     speaker: DEFAULT_SPEAKER,
     mic: DEFAULT_MIC,
     camera: DEFAULT_CAMERA,
+    display: DEFAULT_DISPLAY,
     runInBackground: true,
     autoConnectUsbTether: true,
   };
@@ -168,6 +194,17 @@ function fromAppSettings(raw: AppSettings): SavedSettings {
       torch: raw.camera.torch,
       lockAeAf: raw.camera.lock_ae_af,
     },
+    display: raw.display
+      ? {
+          enabled: raw.display.enabled,
+          useVirtualDisplay: raw.display.use_virtual_display,
+          monitorDeviceName: raw.display.monitor_device_name,
+          resolution: raw.display.resolution,
+          fps: raw.display.fps,
+          bitrate: raw.display.bitrate,
+          codec: raw.display.codec,
+        }
+      : DEFAULT_DISPLAY,
     runInBackground: raw.run_in_background,
     autoConnectUsbTether: raw.auto_connect_usb_tether,
   };
@@ -184,6 +221,7 @@ function loadSavedSettings(): SavedSettings {
       speaker: { ...DEFAULT_SPEAKER, ...(parsed.speaker ?? {}) },
       mic: { ...DEFAULT_MIC, ...(parsed.mic ?? {}) },
       camera: { ...DEFAULT_CAMERA, ...(parsed.camera ?? {}) },
+      display: { ...DEFAULT_DISPLAY, ...(parsed.display ?? {}) },
       runInBackground: parsed.runInBackground ?? true,
       autoConnectUsbTether: parsed.autoConnectUsbTether ?? true,
     };
@@ -213,6 +251,7 @@ export function App() {
   const [usbTetherStatus, setUsbTetherStatus] = useState<UsbTetherStatus>(
     INITIAL_USB_TETHER_STATUS
   );
+  const [vddStatus, setVddStatus] = useState<VddStatus>(INITIAL_VDD_STATUS);
   const [scanning, setScanning] = useState(false);
   const [ipcError, setIpcError] = useState<string | null>(null);
   const [macroEditorOpen, setMacroEditorOpen] = useState(false);
@@ -221,6 +260,7 @@ export function App() {
   const [speaker, setSpeaker] = useState<SpeakerConfigState>(initialSaved.speaker);
   const [mic, setMic] = useState<MicConfigState>(initialSaved.mic);
   const [camera, setCamera] = useState<CameraConfigState>(initialSaved.camera);
+  const [display, setDisplay] = useState<DisplayConfigState>(initialSaved.display);
   const [runInBackground, setRunInBackgroundState] = useState<boolean>(
     initialSaved.runInBackground
   );
@@ -306,26 +346,28 @@ export function App() {
       return;
     }
     const timer = window.setTimeout(() => {
-      persistSettings({ speaker, mic, camera, runInBackground, autoConnectUsbTether });
+      persistSettings({ speaker, mic, camera, display, runInBackground, autoConnectUsbTether });
     }, SETTINGS_PERSIST_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [isMockBrowser, speaker, mic, camera, runInBackground, autoConnectUsbTether]);
+  }, [isMockBrowser, speaker, mic, camera, display, runInBackground, autoConnectUsbTether]);
 
   const refreshDevices = useCallback(async () => {
     setScanning(true);
     try {
-      const [found, playback, sinks, trusted, tetherStatus] = await Promise.all([
+      const [found, playback, sinks, trusted, tetherStatus, vdd] = await Promise.all([
         discoverDevices(),
         listPlaybackDevices(),
         listVbcableSinks(),
         listTrustedDevices(),
         getUsbTetherStatus(),
+        getVddStatus(),
       ]);
       setDevices(found);
       setPlaybackDevices(playback);
       setVbcableSinks(sinks);
       setTrustedDevices(trusted);
       setUsbTetherStatus(tetherStatus);
+      setVddStatus(vdd);
       setMic((prev) => {
         if (sinks.length === 0) return prev;
         const stillValid = prev.sinkDeviceId && sinks.some((s) => s.id === prev.sinkDeviceId);
@@ -360,6 +402,7 @@ export function App() {
       setSpeaker(hydrated.speaker);
       setMic(hydrated.mic);
       setCamera(hydrated.camera);
+      setDisplay(hydrated.display);
       setRunInBackgroundState(hydrated.runInBackground);
       setAutoConnectUsbTetherState(hydrated.autoConnectUsbTether);
     }).then((fn) => {
@@ -393,6 +436,7 @@ export function App() {
           setSpeaker(hydrated.speaker);
           setMic(hydrated.mic);
           setCamera(hydrated.camera);
+          setDisplay(hydrated.display);
           setRunInBackgroundState(hydrated.runInBackground);
           setAutoConnectUsbTetherState(hydrated.autoConnectUsbTether);
         })
@@ -406,6 +450,7 @@ export function App() {
         }
       });
       void setCameraConfig(initialSaved.camera).catch(() => {});
+      void setDisplayConfig(initialSaved.display).catch(() => {});
       void setRunInBackground(initialSaved.runInBackground).catch(() => {});
       void setAutoConnectUsbTether(initialSaved.autoConnectUsbTether).catch(() => {});
     }
@@ -413,6 +458,12 @@ export function App() {
     getUsbTetherStatus()
       .then((status) => {
         if (mounted) setUsbTetherStatus(status);
+      })
+      .catch(() => {});
+
+    getVddStatus()
+      .then((status) => {
+        if (mounted) setVddStatus(status);
       })
       .catch(() => {});
 
@@ -563,6 +614,54 @@ export function App() {
       await setCameraConfig(next);
     } catch (err) {
       setIpcError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleDisplayChange = useCallback(async (next: DisplayConfigState) => {
+    setDisplay(next);
+    setIpcError(null);
+    try {
+      await setDisplayConfig(next);
+    } catch (err) {
+      setIpcError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleInstallVdd = useCallback(async () => {
+    setIpcError(null);
+    try {
+      const status = await installVddDriver();
+      setVddStatus(status);
+      setTelemetry(await getTelemetry());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setIpcError(msg);
+      throw err;
+    }
+  }, []);
+
+  const handleUninstallVdd = useCallback(async () => {
+    setIpcError(null);
+    try {
+      const status = await uninstallVddDriver();
+      setVddStatus(status);
+      setTelemetry(await getTelemetry());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setIpcError(msg);
+      throw err;
+    }
+  }, []);
+
+  const handleRefreshMonitors = useCallback(async () => {
+    setIpcError(null);
+    try {
+      const monitors = await listDisplayMonitors();
+      setVddStatus((prev) => ({ ...prev, monitors }));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setIpcError(msg);
+      throw err;
     }
   }, []);
 
@@ -814,12 +913,22 @@ export function App() {
               />
             </div>
 
-            <div className="lg:col-span-6">
+            <div className="lg:col-span-6 space-y-5">
               <CameraPanel
                 telemetry={telemetry}
                 camera={camera}
                 onCameraChange={handleCameraChange}
                 fetchPreviewFrame={getLatestPreviewFrameRaw}
+              />
+
+              <DisplayPanel
+                telemetry={telemetry}
+                vddStatus={vddStatus}
+                display={display}
+                onDisplayChange={handleDisplayChange}
+                onInstallVdd={handleInstallVdd}
+                onUninstallVdd={handleUninstallVdd}
+                onRefreshMonitors={handleRefreshMonitors}
               />
             </div>
           </div>

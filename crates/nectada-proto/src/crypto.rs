@@ -394,7 +394,7 @@ pub struct MediaCipher {
     session_id: u32,
     tx_dir: u8,
     rx_dir: u8,
-    replay_windows: [ReplayWindow; 6],
+    replay_windows: [ReplayWindow; 8],
 }
 
 impl MediaCipher {
@@ -783,5 +783,123 @@ mod tests {
         let (dec_pong, dec_len) = server_inplace.open_in_place(&mut pong_buf).unwrap();
         assert_eq!(dec_pong, pong_hdr);
         assert_eq!(dec_len, 0);
+    }
+
+    #[test]
+    fn media_cipher_hid_input_stream_seals_opens_and_rejects_replays() {
+        let th = [0xCCu8; 32];
+        let keys = SessionKeys::derive(&[0x31u8; 32], &[0x42u8; 32], th);
+        let server_tx = MediaCipher::new_server(&keys);
+        let mut client_rx = MediaCipher::new_client(&keys);
+
+        // Send seq=5 on Pong first, then seq=5 on HidInput to confirm independent replay windows.
+        let pong_hdr = MediaHeader {
+            stream_id: StreamId::Pong,
+            flags: 0,
+            seq: 5,
+            timestamp_us: 1000,
+        };
+        let pong_wire = server_tx.seal_packet(&pong_hdr, &[]).unwrap();
+        assert_eq!(client_rx.open_packet(&pong_wire).unwrap().0, pong_hdr);
+
+        let hid_ev = crate::HidEvent::MouseMove { dx: -12, dy: 34 };
+        let hid_payload = hid_ev.encode();
+        let hid_hdr = MediaHeader {
+            stream_id: StreamId::HidInput,
+            flags: 0,
+            seq: 5,
+            timestamp_us: 2000,
+        };
+        let hid_wire = server_tx.seal_packet(&hid_hdr, &hid_payload).unwrap();
+        let (dec_hdr, dec_pt) = client_rx.open_packet(&hid_wire).unwrap();
+        assert_eq!(dec_hdr, hid_hdr);
+        assert_eq!(crate::HidEvent::decode(&dec_pt), Ok(hid_ev));
+
+        // Exact replay on HidInput must be rejected
+        assert_eq!(
+            client_rx.open_packet(&hid_wire),
+            Err(CryptoError::ReplayDetected(5))
+        );
+
+        // In-place open on seq=6 succeeds once, then replay rejected
+        let hid_hdr2 = MediaHeader {
+            seq: 6,
+            ..hid_hdr
+        };
+        let mut wire2 = Vec::with_capacity(MEDIA_HEADER_LEN + hid_payload.len() + GCM_TAG_LEN);
+        wire2.extend_from_slice(&hid_hdr2.to_bytes());
+        wire2.extend_from_slice(&hid_payload);
+        server_tx.seal_in_place(&mut wire2).unwrap();
+        let mut replay2 = wire2.clone();
+
+        let (dec_hdr2, pt_len2) = client_rx.open_in_place(&mut wire2).unwrap();
+        assert_eq!(dec_hdr2, hid_hdr2);
+        assert_eq!(pt_len2, hid_payload.len());
+        assert_eq!(
+            &wire2[MEDIA_HEADER_LEN..MEDIA_HEADER_LEN + pt_len2],
+            &hid_payload
+        );
+        assert_eq!(
+            client_rx.open_in_place(&mut replay2),
+            Err(CryptoError::ReplayDetected(6))
+        );
+    }
+
+    #[test]
+    fn media_cipher_display_video_stream_has_independent_replay_window() {
+        let th = [0xDDu8; 32];
+        let keys = SessionKeys::derive(&[0x51u8; 32], &[0x62u8; 32], th);
+        let client_tx = MediaCipher::new_client(&keys);
+        let mut server_rx = MediaCipher::new_server(&keys);
+
+        // Send seq=10 on HidInput first, then seq=10 on DisplayVideo to verify slot 7 is independent of slot 6.
+        let hid_hdr = MediaHeader {
+            stream_id: StreamId::HidInput,
+            flags: 0,
+            seq: 10,
+            timestamp_us: 1000,
+        };
+        let hid_wire = client_tx
+            .seal_packet(&hid_hdr, &crate::HidEvent::ReleaseAll.encode())
+            .unwrap();
+        assert_eq!(server_rx.open_packet(&hid_wire).unwrap().0, hid_hdr);
+
+        let disp_payload = b"\x00\x00\x00\x01\x67\x42\x00\x28\x00\x00\x00\x01\x65\x88";
+        let disp_hdr = MediaHeader {
+            stream_id: StreamId::DisplayVideo,
+            flags: flags::END_OR_KEYFRAME,
+            seq: 10,
+            timestamp_us: 16_667,
+        };
+        let disp_wire = client_tx.seal_packet(&disp_hdr, disp_payload).unwrap();
+        let (dec_hdr, dec_pt) = server_rx.open_packet(&disp_wire).unwrap();
+        assert_eq!(dec_hdr, disp_hdr);
+        assert_eq!(dec_pt.as_slice(), disp_payload.as_slice());
+
+        // Exact replay on DisplayVideo rejected
+        assert_eq!(
+            server_rx.open_packet(&disp_wire),
+            Err(CryptoError::ReplayDetected(10))
+        );
+
+        // seal_in_place_at(4) for 4-byte TCP length prefix on :49203 works cleanly
+        let disp_hdr2 = MediaHeader {
+            seq: 11,
+            timestamp_us: 33_333,
+            ..disp_hdr
+        };
+        let mut framed = Vec::with_capacity(4 + MEDIA_HEADER_LEN + disp_payload.len() + GCM_TAG_LEN);
+        framed.extend_from_slice(&[0u8; 4]);
+        framed.extend_from_slice(&disp_hdr2.to_bytes());
+        framed.extend_from_slice(disp_payload);
+        let sealed_len = client_tx.seal_in_place_at(&mut framed, 4).unwrap();
+        assert_eq!(sealed_len, MEDIA_HEADER_LEN + disp_payload.len() + GCM_TAG_LEN);
+        let (dec_hdr2, pt_len2) = server_rx.open_in_place(&mut framed[4..]).unwrap();
+        assert_eq!(dec_hdr2, disp_hdr2);
+        assert_eq!(pt_len2, disp_payload.len());
+        assert_eq!(
+            &framed[4 + MEDIA_HEADER_LEN..4 + MEDIA_HEADER_LEN + pt_len2],
+            disp_payload
+        );
     }
 }
