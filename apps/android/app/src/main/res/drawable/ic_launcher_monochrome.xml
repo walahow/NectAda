@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Android 13+ Material You monochrome themed icon (asymmetric PC ↔ Phone double-diamond) -->
+    <!-- Side stubs -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.55"
+        android:pathData="M21.5,52.8 h6 v2.4 h-6 z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillAlpha="0.55"
+        android:pathData="M80.5,52.8 h6 v2.4 h-6 z" />
+
+    <!-- Connector bridge -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54.6,52.3 h9.4 v3.4 h-9.4 z" />
+
+    <!-- Left LARGE PC diamond outline + inner core -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.2"
+        android:fillColor="#00000000"
+        android:pathData="M41.2,41.2 L54.0,54 L41.2,66.8 L28.4,54 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M41.2,49.4 L45.8,54 L41.2,58.6 L36.6,54 Z" />
+
+    <!-- Right COMPACT Phone diamond outline + inner core -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="2.8"
+        android:fillColor="#00000000"
+        android:pathData="M72.2,46.2 L80.0,54 L72.2,61.8 L64.4,54 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M72.2,51.1 L75.1,54 L72.2,56.9 L69.3,54 Z" />
+</vector>

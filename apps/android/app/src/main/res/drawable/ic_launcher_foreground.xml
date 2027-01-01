@@ -4,22 +4,47 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Connector bridge line between PC & Android nodes -->
+    <!-- Asymmetric PC (large left node) ↔ Android Phone (compact right node) double-diamond mark -->
+    <!-- Outer translucent halos -->
+    <path
+        android:fillColor="#382EB846"
+        android:pathData="M41.2,35.6 L59.6,54 L41.2,72.4 L22.8,54 Z" />
+    <path
+        android:fillColor="#3DFACC15"
+        android:pathData="M72.2,42 L84.2,54 L72.2,66 L60.2,54 Z" />
+
+    <!-- Subtle side terminal stubs -->
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M21.5,52.8 h7 v2.4 h-7 z" />
+    <path
+        android:fillColor="#66FFFFFF"
+        android:pathData="M79.5,52.8 h7 v2.4 h-7 z" />
+
+    <!-- Emerald connector bridge (capped cleanly by both diamond frames drawn on top) -->
     <path
         android:fillColor="#2EB846"
-        android:pathData="M47,52.5h14v3h-14z" />
-    <!-- Left diamond node (PC) -->
+        android:pathData="M53,52.3 h12 v3.4 h-12 z" />
+
+    <!-- Left LARGE diamond node (PC) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M41.2,39.6 L55.6,54 L41.2,68.4 L26.8,54 Z" />
+    <path
+        android:fillColor="#121215"
+        android:pathData="M41.2,43.4 L51.8,54 L41.2,64.6 L30.6,54 Z" />
     <path
         android:fillColor="#2EB846"
-        android:pathData="M38,43l11,11l-11,11l-11,-11z" />
+        android:pathData="M41.2,49.4 L45.8,54 L41.2,58.6 L36.6,54 Z" />
+
+    <!-- Right COMPACT diamond node (Phone) -->
     <path
-        android:fillColor="#18181B"
-        android:pathData="M38,49l5,5l-5,5l-5,-5z" />
-    <!-- Right diamond node (Android) -->
+        android:fillColor="#FFFFFF"
+        android:pathData="M72.2,44.8 L81.4,54 L72.2,63.2 L63.0,54 Z" />
     <path
-        android:fillColor="#2EB846"
-        android:pathData="M70,43l11,11l-11,11l-11,-11z" />
+        android:fillColor="#121215"
+        android:pathData="M72.2,47.8 L78.4,54 L72.2,60.2 L66.0,54 Z" />
     <path
-        android:fillColor="#18181B"
-        android:pathData="M70,49l5,5l-5,5l-5,-5z" />
+        android:fillColor="#FACC15"
+        android:pathData="M72.2,51.1 L75.1,54 L72.2,56.9 L69.3,54 Z" />
 </vector>

@@ -45,39 +45,40 @@ function HydeDiamondNodeIcon({
   beatTick: number;
   connected: boolean;
 }) {
-  const leftOuter = '9,4.5 16.5,12 9,19.5 1.5,12';
-  const leftStroke = '9,6.2 14.8,12 9,17.8 3.2,12';
-  const leftCore = '9,10.7 10.3,12 9,13.3 7.7,12';
-  const rightOuter = '31,4.5 38.5,12 31,19.5 23.5,12';
-  const rightStroke = '31,6.2 36.8,12 31,17.8 25.2,12';
-  const rightCore = '31,10.7 32.3,12 31,13.3 29.7,12';
+  // Asymmetric PC (large left node) ↔ Phone (compact right node) double-diamond mark
+  const leftOuter = '12,3.6 20.4,12 12,20.4 3.6,12';
+  const leftStroke = '12,5.4 18.6,12 12,18.6 5.4,12';
+  const leftCore = '12,10.2 13.8,12 12,13.8 10.2,12';
+  const rightOuter = '31,6.4 36.6,12 31,17.6 25.4,12';
+  const rightStroke = '31,7.8 35.2,12 31,16.2 26.8,12';
+  const rightCore = '31,10.75 32.25,12 31,13.25 29.75,12';
 
   return (
     <span className="relative inline-flex items-center justify-center">
       <svg width="36" height="22" viewBox="0 0 40 24" fill="none" aria-hidden="true">
         <line
-          x1="0.5"
+          x1="1.2"
           y1="12"
-          x2="3.2"
+          x2="5.4"
           y2="12"
           stroke="currentColor"
           strokeWidth="1.35"
           strokeOpacity="0.45"
         />
         <line
-          x1="36.8"
+          x1="35.2"
           y1="12"
-          x2="39.5"
+          x2="38.8"
           y2="12"
           stroke="currentColor"
           strokeWidth="1.35"
           strokeOpacity="0.45"
         />
-        {/* Connector bridge line between PC node & Android node */}
+        {/* Connector bridge line between PC node & Android phone node */}
         <line
-          x1="14.8"
+          x1="18.6"
           y1="12"
-          x2="25.2"
+          x2="26.8"
           y2="12"
           stroke={connected && !open ? '#2eb846' : 'currentColor'}
           strokeWidth="1.75"
@@ -89,18 +90,18 @@ function HydeDiamondNodeIcon({
         />
         <polygon
           points={rightOuter}
-          fill={connected ? '#2eb846' : 'currentColor'}
-          fillOpacity={open ? '0.24' : connected ? '0.22' : '0.12'}
+          fill={connected ? '#eab308' : 'currentColor'}
+          fillOpacity={open ? '0.26' : connected ? '0.24' : '0.12'}
         />
         <polygon points={leftStroke} stroke="currentColor" strokeWidth="1.65" fill="none" />
-        <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.65" fill="none" />
+        <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.55" fill="none" />
         <polygon
           points={leftCore}
           fill={connected && !open ? '#2eb846' : 'currentColor'}
         />
         <polygon
           points={rightCore}
-          fill={connected && !open ? '#2eb846' : 'currentColor'}
+          fill={connected && !open ? '#eab308' : 'currentColor'}
         />
       </svg>
 
@@ -113,9 +114,9 @@ function HydeDiamondNodeIcon({
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 text-[#2eb846] animate-diamond-beat"
         >
-          <line x1="14.8" y1="12" x2="25.2" y2="12" stroke="currentColor" strokeWidth="1.75" />
+          <line x1="18.6" y1="12" x2="26.8" y2="12" stroke="currentColor" strokeWidth="1.75" />
           <polygon points={leftStroke} stroke="currentColor" strokeWidth="1.75" fill="none" />
-          <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.75" fill="none" />
+          <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.65" fill="none" />
         </svg>
       )}
 
@@ -129,9 +130,9 @@ function HydeDiamondNodeIcon({
           aria-hidden="true"
           className="pointer-events-none absolute inset-0 animate-diamond-explode"
         >
-          <line x1="14.8" y1="12" x2="25.2" y2="12" stroke="currentColor" strokeWidth="1.65" />
+          <line x1="18.6" y1="12" x2="26.8" y2="12" stroke="currentColor" strokeWidth="1.65" />
           <polygon points={leftStroke} stroke="currentColor" strokeWidth="1.65" fill="none" />
-          <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.65" fill="none" />
+          <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.55" fill="none" />
         </svg>
       )}
     </span>

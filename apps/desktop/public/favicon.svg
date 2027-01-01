@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <!-- Outer translucent halos -->
+  <polygon points="40,30 74,64 40,98 6,64" fill="#2EB846" fill-opacity="0.22" />
+  <polygon points="98,42 120,64 98,86 76,64" fill="#FACC15" fill-opacity="0.24" />
+
+  <!-- Side terminal stubs (tucked cleanly behind diamond tips) -->
+  <rect x="4" y="61.5" width="11" height="5" fill="#71717A" fill-opacity="0.72" />
+  <rect x="113" y="61.5" width="11" height="5" fill="#71717A" fill-opacity="0.72" />
+
+  <!-- Center link bridge (capped cleanly by both diamond frames drawn on top) -->
+  <rect x="61" y="59.4" width="26" height="9.2" fill="#18181B" fill-opacity="0.88" />
+  <rect x="61" y="61" width="26" height="6" fill="#2EB846" />
+
+  <!-- Left LARGE Diamond (PC Node): dual-contrast obsidian keyline + white frame + dark core well -->
+  <polygon points="40,35.2 68.8,64 40,92.8 11.2,64" fill="#18181B" fill-opacity="0.90" />
+  <polygon points="40,37 67,64 40,91 13,64" fill="#FFFFFF" />
+  <polygon points="40,43.5 60.5,64 40,84.5 19.5,64" fill="#121215" />
+  <polygon points="40,55.5 48.5,64 40,72.5 31.5,64" fill="#2EB846" />
+
+  <!-- Right COMPACT Diamond (Phone Node): dual-contrast obsidian keyline + white frame + dark core well -->
+  <polygon points="98,45.4 116.6,64 98,82.6 79.4,64" fill="#18181B" fill-opacity="0.90" />
+  <polygon points="98,47 115,64 98,81 81,64" fill="#FFFFFF" />
+  <polygon points="98,52.4 109.6,64 98,75.6 86.4,64" fill="#121215" />
+  <polygon points="98,58.6 103.4,64 98,69.4 92.6,64" fill="#FACC15" />
+</svg>
