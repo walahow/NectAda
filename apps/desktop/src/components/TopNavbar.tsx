@@ -5,11 +5,9 @@ import {
   ExternalLink,
   EyeOff,
   Keyboard,
-  LayoutGrid,
   Power,
   RefreshCw,
   ShieldCheck,
-  Usb,
 } from 'lucide-react';
 import { checkForUpdates, getDiagnosticsReport } from '../lib/tauriApi';
 import type {
@@ -25,7 +23,6 @@ interface TopNavbarProps {
   systemSettings: SystemSettingsState;
   usbTetherStatus: UsbTetherStatus;
   onOpenMacros: () => void;
-  onToggleOledBlackout: (next: boolean) => void;
   onDisconnect: () => void;
   onToggleRunInBackground: (next: boolean) => void;
   onToggleLaunchOnStartup: (next: boolean) => void;
@@ -36,6 +33,18 @@ interface TopNavbarProps {
 
 const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.1.0';
 
+// Exact double-diamond geometry matching apps/desktop/public/favicon.svg (viewBox 0 26 128 76)
+const PC_HALO_POINTS = '40,30 74,64 40,98 6,64';
+const PHONE_HALO_POINTS = '98,42 120,64 98,86 76,64';
+const PC_KEYLINE_POINTS = '40,35.2 68.8,64 40,92.8 11.2,64';
+const PC_FRAME_POINTS = '40,37 67,64 40,91 13,64';
+const PC_WELL_POINTS = '40,43.5 60.5,64 40,84.5 19.5,64';
+const PC_CORE_POINTS = '40,55.5 48.5,64 40,72.5 31.5,64';
+const PHONE_KEYLINE_POINTS = '98,45.4 116.6,64 98,82.6 79.4,64';
+const PHONE_FRAME_POINTS = '98,47 115,64 98,81 81,64';
+const PHONE_WELL_POINTS = '98,52.4 109.6,64 98,75.6 86.4,64';
+const PHONE_CORE_POINTS = '98,58.6 103.4,64 98,69.4 92.6,64';
+
 function HydeDiamondNodeIcon({
   open,
   beatTick,
@@ -45,96 +54,114 @@ function HydeDiamondNodeIcon({
   beatTick: number;
   connected: boolean;
 }) {
-  // Asymmetric PC (large left node) ↔ Phone (compact right node) double-diamond mark
-  const leftOuter = '12,3.6 20.4,12 12,20.4 3.6,12';
-  const leftStroke = '12,5.4 18.6,12 12,18.6 5.4,12';
-  const leftCore = '12,10.2 13.8,12 12,13.8 10.2,12';
-  const rightOuter = '31,6.4 36.6,12 31,17.6 25.4,12';
-  const rightStroke = '31,7.8 35.2,12 31,16.2 26.8,12';
-  const rightCore = '31,10.75 32.25,12 31,13.25 29.75,12';
+  const bridgeKeylineFill = connected ? '#18181B' : open ? '#3F3F46' : '#71717A';
+  const bridgeKeylineOpacity = connected ? '0.88' : '0.55';
+  const bridgeCoreFill = connected ? '#2EB846' : open ? '#71717A' : '#A1A1AA';
+
+  const phoneKeylineFill = connected ? '#18181B' : open ? '#3F3F46' : '#71717A';
+  const phoneKeylineOpacity = connected ? '0.90' : '0.82';
+  const phoneFrameFill = connected ? '#FAFAFB' : open ? '#71717A' : '#E4E4E7';
+  const phoneWellFill = connected ? '#121215' : open ? '#27272A' : '#71717A';
+  const phoneCoreFill = connected ? '#FACC15' : open ? '#52525B' : '#A1A1AA';
 
   return (
     <span className="relative inline-flex items-center justify-center">
-      <svg width="36" height="22" viewBox="0 0 40 24" fill="none" aria-hidden="true">
-        <line
-          x1="1.2"
-          y1="12"
-          x2="5.4"
-          y2="12"
-          stroke="currentColor"
-          strokeWidth="1.35"
-          strokeOpacity="0.45"
-        />
-        <line
-          x1="35.2"
-          y1="12"
-          x2="38.8"
-          y2="12"
-          stroke="currentColor"
-          strokeWidth="1.35"
-          strokeOpacity="0.45"
-        />
-        {/* Connector bridge line between PC node & Android phone node */}
-        <line
-          x1="18.6"
-          y1="12"
-          x2="26.8"
-          y2="12"
-          stroke={connected && !open ? '#2eb846' : 'currentColor'}
-          strokeWidth="1.75"
-        />
+      <svg width="42" height="25" viewBox="0 26 128 76" fill="none" aria-hidden="true">
+        {/* Outer translucent halos: PC node is always active; Phone halo lights when connected */}
         <polygon
-          points={leftOuter}
-          fill={connected ? '#2eb846' : 'currentColor'}
-          fillOpacity={open ? '0.24' : connected ? '0.22' : '0.12'}
+          points={PC_HALO_POINTS}
+          fill="#2EB846"
+          fillOpacity={open ? '0.32' : '0.24'}
         />
+        {connected ? (
+          <polygon
+            points={PHONE_HALO_POINTS}
+            fill="#FACC15"
+            fillOpacity={open ? '0.32' : '0.26'}
+          />
+        ) : null}
+
+        {/* Side terminal stubs tucked behind diamond tips */}
+        <rect
+          x="4"
+          y="61.5"
+          width="11"
+          height="5"
+          fill="#71717A"
+          fillOpacity={open ? '0.85' : '0.72'}
+        />
+        <rect
+          x="113"
+          y="61.5"
+          width="11"
+          height="5"
+          fill={connected ? '#71717A' : '#A1A1AA'}
+          fillOpacity={connected ? (open ? '0.85' : '0.72') : '0.45'}
+        />
+
+        {/* Center link bridge */}
+        <rect
+          x="61"
+          y="59.4"
+          width="26"
+          height="9.2"
+          fill={bridgeKeylineFill}
+          fillOpacity={bridgeKeylineOpacity}
+        />
+        <rect x="61" y="61" width="26" height="6" fill={bridgeCoreFill} />
+
+        {/* Left LARGE Diamond (PC Node): always ON */}
+        <polygon points={PC_KEYLINE_POINTS} fill="#18181B" fillOpacity="0.90" />
+        <polygon points={PC_FRAME_POINTS} fill="#FAFAFB" />
+        <polygon points={PC_WELL_POINTS} fill="#121215" />
+        <polygon points={PC_CORE_POINTS} fill="#2EB846" />
+
+        {/* Right COMPACT Diamond (Phone Node): yellow ON when connected, muted gray when standby */}
         <polygon
-          points={rightOuter}
-          fill={connected ? '#eab308' : 'currentColor'}
-          fillOpacity={open ? '0.26' : connected ? '0.24' : '0.12'}
+          points={PHONE_KEYLINE_POINTS}
+          fill={phoneKeylineFill}
+          fillOpacity={phoneKeylineOpacity}
         />
-        <polygon points={leftStroke} stroke="currentColor" strokeWidth="1.65" fill="none" />
-        <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.55" fill="none" />
-        <polygon
-          points={leftCore}
-          fill={connected && !open ? '#2eb846' : 'currentColor'}
-        />
-        <polygon
-          points={rightCore}
-          fill={connected && !open ? '#eab308' : 'currentColor'}
-        />
+        <polygon points={PHONE_FRAME_POINTS} fill={phoneFrameFill} />
+        <polygon points={PHONE_WELL_POINTS} fill={phoneWellFill} />
+        <polygon points={PHONE_CORE_POINTS} fill={phoneCoreFill} />
       </svg>
 
-      {connected && (
-        <svg
-          width="36"
-          height="22"
-          viewBox="0 0 40 24"
-          fill="none"
+      {connected ? (
+        <span
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 text-[#2eb846] animate-diamond-beat"
+          className="pointer-events-none absolute inset-0 flex items-center justify-center animate-diamond-beat"
         >
-          <line x1="18.6" y1="12" x2="26.8" y2="12" stroke="currentColor" strokeWidth="1.75" />
-          <polygon points={leftStroke} stroke="currentColor" strokeWidth="1.75" fill="none" />
-          <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.65" fill="none" />
-        </svg>
-      )}
+          <svg width="42" height="25" viewBox="0 26 128 76" fill="none">
+            <rect x="61" y="61.5" width="26" height="5" fill="#2EB846" />
+            <polygon points={PC_FRAME_POINTS} stroke="#2EB846" strokeWidth="3.5" fill="none" />
+            <polygon points={PHONE_FRAME_POINTS} stroke="#EAB308" strokeWidth="3.5" fill="none" />
+          </svg>
+        </span>
+      ) : null}
 
-      {beatTick > 0 && (
-        <svg
+      {beatTick > 0 ? (
+        <span
           key={beatTick}
-          width="36"
-          height="22"
-          viewBox="0 0 40 24"
-          fill="none"
           aria-hidden="true"
-          className="pointer-events-none absolute inset-0 animate-diamond-explode"
+          className="pointer-events-none absolute inset-0 flex items-center justify-center animate-diamond-explode"
         >
-          <line x1="18.6" y1="12" x2="26.8" y2="12" stroke="currentColor" strokeWidth="1.65" />
-          <polygon points={leftStroke} stroke="currentColor" strokeWidth="1.65" fill="none" />
-          <polygon points={rightStroke} stroke="currentColor" strokeWidth="1.55" fill="none" />
-        </svg>
-      )}
+          <svg width="42" height="25" viewBox="0 26 128 76" fill="none">
+            <polygon points={PC_FRAME_POINTS} stroke="#2EB846" strokeWidth="3.5" fill="none" />
+            {connected ? (
+              <>
+                <rect x="61" y="61.5" width="26" height="5" fill="#2EB846" />
+                <polygon
+                  points={PHONE_FRAME_POINTS}
+                  stroke="#FACC15"
+                  strokeWidth="3.5"
+                  fill="none"
+                />
+              </>
+            ) : null}
+          </svg>
+        </span>
+      ) : null}
     </span>
   );
 }
@@ -145,7 +172,6 @@ export const TopNavbar = memo(function TopNavbar({
   systemSettings,
   usbTetherStatus,
   onOpenMacros,
-  onToggleOledBlackout,
   onDisconnect,
   onToggleRunInBackground,
   onToggleLaunchOnStartup,
@@ -258,94 +284,71 @@ export const TopNavbar = memo(function TopNavbar({
     return () => window.removeEventListener('resize', updatePosition);
   }, [infoOpen]);
 
-  const transportLabel = !telemetry.connected ? 'STANDBY' : 'USB TETHER';
+  const isEncryptedLink = telemetry.connected && telemetry.encrypted;
 
   return (
-    <header className="sticky top-0 z-40 w-full border-b border-zinc-200 bg-white">
+    <header className="relative z-20 w-full border-b border-zinc-200/90 bg-[#fafafb]">
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 md:px-6 gap-3">
-        {/* Left: Brand Identity */}
-        <div className="flex items-baseline gap-2 min-w-0">
-          <h1 className="text-lg md:text-xl font-extrabold tracking-tight text-zinc-900">
-            NECTADA
-          </h1>
-          <span className="hidden sm:inline text-[10px] font-mono font-light text-zinc-400 tracking-tight whitespace-nowrap">
-            AV.BRIDGE // LAB
+        {/* Left: Brand Identity + Encryption Seal */}
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <h1 className="text-lg md:text-xl font-extrabold tracking-tight text-[#18181b]">
+              NECTADA
+            </h1>
+            <span className="hidden sm:inline text-[10px] font-mono font-light text-zinc-500 tracking-tight whitespace-nowrap">
+              AV.BRIDGE // LAB
+            </span>
+          </div>
+
+          <span
+            aria-hidden="true"
+            className="hidden sm:inline-block h-3.5 w-px bg-zinc-300/80 shrink-0"
+          />
+
+          <span
+            title={
+              isEncryptedLink
+                ? 'End-to-end AES-256-GCM encryption active'
+                : 'AES-256-GCM encryption ready on standby'
+            }
+            aria-label={
+              isEncryptedLink
+                ? 'AES-256 encryption active'
+                : 'AES-256 encryption ready on standby'
+            }
+            className={`inline-flex items-center gap-1 border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-[0.14em] whitespace-nowrap transition-colors ${
+              isEncryptedLink
+                ? 'border-[#2eb846]/45 bg-[#2eb846]/10 text-[#19712a]'
+                : 'border-zinc-200/90 bg-zinc-100/80 text-zinc-600'
+            }`}
+          >
+            <ShieldCheck
+              size={11}
+              aria-hidden="true"
+              className={isEncryptedLink ? 'text-[#2eb846] shrink-0' : 'text-zinc-500 shrink-0'}
+            />
+            AES-256
           </span>
-          {isMockBrowser && (
+
+          {isMockBrowser ? (
             <span className="hidden md:inline-flex items-center border border-zinc-300 bg-zinc-100 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-zinc-600">
               SIMULATED
             </span>
-          )}
+          ) : null}
         </div>
 
-        {/* Center: Link Status Badge */}
-        <div className="hidden sm:flex items-center gap-2 border border-zinc-200 bg-zinc-50 px-3 h-8">
-          <span
-            aria-hidden="true"
-            className={`h-2 w-2 rounded-none ${
-              telemetry.connected ? 'bg-[#2eb846]' : 'bg-zinc-400'
-            }`}
-          />
-          {telemetry.connected && (
-            <Usb size={12} className="text-zinc-700" aria-hidden="true" />
-          )}
-          <span className="font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-zinc-900">
-            {transportLabel}
-          </span>
-          {telemetry.connected && telemetry.encrypted && (
-            <span className="inline-flex items-center gap-1 border border-[#2eb846]/40 bg-[#2eb846]/10 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-[#1d7a2e]">
-              <ShieldCheck size={10} aria-hidden="true" />
-              AES-256
-            </span>
-          )}
-          {telemetry.connected &&
-            telemetry.link_kind === 'usb_tether' &&
-            telemetry.usb_tether_local_only === true && (
-              <span className="inline-flex items-center border border-[#2eb846]/40 bg-[#2eb846]/10 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-[#1d7a2e]">
-                LOCAL-ONLY
-              </span>
-            )}
-          {telemetry.connected &&
-            telemetry.link_kind === 'usb_tether' &&
-            telemetry.usb_tether_local_only === false && (
-              <span className="inline-flex items-center border border-amber-400 bg-amber-50 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wider text-amber-800">
-                NET ROUTE
-              </span>
-            )}
-          {telemetry.connected && telemetry.device_name && (
-            <span className="border-l border-zinc-300 pl-2 font-mono text-[10px] text-zinc-500 max-w-[180px] truncate">
-              {telemetry.device_name}
-            </span>
-          )}
-        </div>
-
-        {/* Right: Quick Controls + Diamond Link Indicator */}
+        {/* Right: Quick Controls + Double-Diamond Core Node */}
         <div className="flex items-center justify-end gap-2">
           <button
             type="button"
             onClick={onOpenMacros}
-            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-none border border-zinc-200 bg-white font-mono text-[10px] font-bold uppercase tracking-wider text-zinc-800 hover:bg-zinc-900 hover:text-white hover:border-zinc-900 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-none border border-zinc-300/90 bg-[#fafafb] font-mono text-[10px] font-bold uppercase tracking-wider text-[#27272a] hover:bg-[#18181b] hover:text-[#fafafb] hover:border-[#18181b] transition-colors cursor-pointer"
           >
             <Keyboard size={12} aria-hidden="true" />
             <span className="hidden md:inline">MACROS</span>
           </button>
 
-          <button
-            type="button"
-            aria-pressed={telemetry.oled_blackout}
-            disabled={!telemetry.connected}
-            onClick={() => onToggleOledBlackout(!telemetry.oled_blackout)}
-            className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-none border font-mono text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-              telemetry.oled_blackout
-                ? 'bg-zinc-900 text-white border-zinc-900'
-                : 'bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-900 hover:text-white hover:border-zinc-900'
-            }`}
-          >
-            <LayoutGrid size={12} aria-hidden="true" />
-            <span className="hidden md:inline">OLED DOCK</span>
-          </button>
-
-          {/* HYDE Diamond Link Node + Protocol Info & System Settings Popover */}
+          {/* HYDE Double-Diamond Link Node + Protocol Info & System Settings Popover */}
           <div className="relative" ref={popoverWrapperRef}>
             <button
               type="button"
@@ -353,14 +356,23 @@ export const TopNavbar = memo(function TopNavbar({
                 setInfoOpen((o) => !o);
                 setBeatTick((t) => t + 1);
               }}
-              aria-label="NectAda core telemetry and system settings"
+              title={
+                telemetry.connected
+                  ? 'PC ↔ Phone Connected · System Settings'
+                  : 'PC Ready · Waiting for Phone · System Settings'
+              }
+              aria-label={
+                telemetry.connected
+                  ? 'NectAda core connected — open telemetry and system settings'
+                  : 'NectAda PC ready, phone disconnected — open telemetry and system settings'
+              }
               aria-expanded={infoOpen}
-              className={`relative flex items-center justify-center h-9 px-2 rounded-none border transition-colors cursor-pointer ${
+              className={`relative flex items-center justify-center h-9 px-2.5 rounded-none border transition-colors cursor-pointer ${
                 infoOpen
-                  ? 'bg-zinc-900 text-white border-zinc-900'
+                  ? 'bg-[#18181b] text-[#fafafb] border-[#18181b]'
                   : telemetry.connected
-                  ? 'bg-white text-zinc-900 border-[#2eb846] hover:bg-zinc-900 hover:text-white hover:border-zinc-900'
-                  : 'bg-white text-zinc-800 border-zinc-200 hover:bg-zinc-900 hover:text-white hover:border-zinc-900'
+                  ? 'bg-[#fafafb] text-[#18181b] border-[#2eb846]/70 hover:bg-[#2eb846]/[0.06] hover:border-[#2eb846]'
+                  : 'bg-[#fafafb] text-[#27272a] border-zinc-300/90 hover:bg-zinc-100/90 hover:border-[#18181b]'
               }`}
             >
               <HydeDiamondNodeIcon
@@ -370,21 +382,21 @@ export const TopNavbar = memo(function TopNavbar({
               />
             </button>
 
-            {infoOpen && (
+            {infoOpen ? (
               <div
                 ref={popoverPanelRef}
                 style={{ transform: `translateX(calc(-50% + ${shiftX}px))` }}
-                className="absolute left-1/2 top-full mt-2.5 w-80 max-h-[calc(100vh-5rem)] overflow-y-auto rounded-none border border-zinc-300 bg-white p-4 shadow-[8px_8px_0px_0px_rgba(24,24,27,0.16)] z-50"
+                className="absolute left-1/2 top-full mt-2.5 w-80 max-h-[calc(100vh-5rem)] overflow-y-auto rounded-none border border-zinc-300/90 bg-[#fafafb] p-4 shadow-[8px_8px_0px_0px_rgba(24,24,27,0.14)] z-50"
               >
                 <span
                   aria-hidden="true"
                   style={{ left: `calc(50% - ${shiftX}px)` }}
-                  className="pointer-events-none absolute -top-1.5 -translate-x-1/2 h-2.5 w-2.5 rotate-45 bg-zinc-900 border-t border-l border-zinc-900"
+                  className="pointer-events-none absolute -top-1.5 -translate-x-1/2 h-2.5 w-2.5 rotate-45 bg-[#18181b] border-t border-l border-[#18181b]"
                 />
-                <div className="absolute top-0 left-0 w-full h-1 bg-zinc-900" />
+                <div className="absolute top-0 left-0 w-full h-1 bg-[#18181b]" />
                 <div className="flex items-center gap-2 mb-2 pt-1">
-                  <ShieldCheck size={15} className="text-[#2eb846] shrink-0" aria-hidden="true" />
-                  <p className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-zinc-900">
+                  <ShieldCheck size={15} className="text-[#23993a] shrink-0" aria-hidden="true" />
+                  <p className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-[#18181b]">
                     // NECTADA_CORE_V{APP_VERSION}
                   </p>
                 </div>
@@ -392,20 +404,20 @@ export const TopNavbar = memo(function TopNavbar({
                   Lossless 48 kHz WASAPI audio &amp; DXVA hardware-decoded 1080p30 virtual camera
                   over Local-Only USB Tethering.
                 </p>
-                <div className="space-y-1.5 border-t border-zinc-100 pt-2.5 font-mono text-[10px] text-zinc-500">
+                <div className="space-y-1.5 border-t border-zinc-200/80 pt-2.5 font-mono text-[10px] text-zinc-500">
                   <div className="flex justify-between">
                     <span>CONTROL</span>
-                    <span className="font-bold text-zinc-900">TCP :49200</span>
+                    <span className="font-bold text-[#18181b]">TCP :49200</span>
                   </div>
                   <div className="flex justify-between">
                     <span>MEDIA</span>
-                    <span className="font-bold text-zinc-900">TCP :49201 / :49203</span>
+                    <span className="font-bold text-[#18181b]">TCP :49201 / :49203</span>
                   </div>
                   <div className="flex justify-between">
                     <span>VIRTUAL CAM</span>
                     <span
                       className={`font-bold ${
-                        telemetry.vcam_registered ? 'text-[#2eb846]' : 'text-amber-600'
+                        telemetry.vcam_registered ? 'text-[#1d7a2e]' : 'text-amber-700'
                       }`}
                     >
                       {telemetry.vcam_registered ? 'REGISTERED' : 'NOT REGISTERED'}
@@ -417,9 +429,9 @@ export const TopNavbar = memo(function TopNavbar({
                       className={`font-bold ${
                         usbTetherStatus.guard_installed
                           ? usbTetherStatus.guard_paused
-                            ? 'text-amber-600'
-                            : 'text-[#2eb846]'
-                          : 'text-zinc-500'
+                            ? 'text-amber-700'
+                            : 'text-[#1d7a2e]'
+                          : 'text-zinc-600'
                       }`}
                     >
                       {usbTetherStatus.guard_installed
@@ -432,17 +444,17 @@ export const TopNavbar = memo(function TopNavbar({
                 </div>
 
                 {/* System Settings inside App Logo Popover */}
-                <div className="mt-3 pt-3 border-t border-zinc-200 space-y-2.5">
-                  <p className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-zinc-900">
+                <div className="mt-3 pt-3 border-t border-zinc-200/90 space-y-2.5">
+                  <p className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-[#18181b]">
                     // SYSTEM_SETTINGS
                   </p>
 
-                  <div className="flex items-start justify-between gap-3 border border-zinc-200 bg-zinc-50/70 p-2.5">
+                  <div className="flex items-start justify-between gap-3 border border-zinc-200/90 bg-[#f3f3f6]/80 p-2.5">
                     <div className="min-w-0">
-                      <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-zinc-900">
+                      <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#18181b]">
                         Run in Background
                       </p>
-                      <p className="text-[11px] text-zinc-500 leading-snug mt-0.5">
+                      <p className="text-[11px] text-zinc-600 leading-snug mt-0.5">
                         Keep in system tray icons instead of taskbar when closed.
                       </p>
                     </div>
@@ -452,8 +464,8 @@ export const TopNavbar = memo(function TopNavbar({
                       onClick={() => onToggleRunInBackground(!systemSettings.runInBackground)}
                       className={`shrink-0 inline-flex items-center gap-1.5 border px-2.5 py-1 font-mono text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
                         systemSettings.runInBackground
-                          ? 'border-[#2eb846] bg-[#2eb846]/10 text-[#0a4a1c]'
-                          : 'border-zinc-300 bg-white text-zinc-500 hover:bg-zinc-100'
+                          ? 'border-[#2eb846] bg-[#2eb846]/10 text-[#19712a]'
+                          : 'border-zinc-300 bg-[#fafafb] text-zinc-600 hover:bg-zinc-100'
                       }`}
                     >
                       <span
@@ -465,12 +477,12 @@ export const TopNavbar = memo(function TopNavbar({
                     </button>
                   </div>
 
-                  <div className="flex items-start justify-between gap-3 border border-zinc-200 bg-zinc-50/70 p-2.5">
+                  <div className="flex items-start justify-between gap-3 border border-zinc-200/90 bg-[#f3f3f6]/80 p-2.5">
                     <div className="min-w-0">
-                      <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-zinc-900">
+                      <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#18181b]">
                         Start on Startup
                       </p>
-                      <p className="text-[11px] text-zinc-500 leading-snug mt-0.5">
+                      <p className="text-[11px] text-zinc-600 leading-snug mt-0.5">
                         Launch silently in background tray on Windows sign-in.
                       </p>
                     </div>
@@ -480,8 +492,8 @@ export const TopNavbar = memo(function TopNavbar({
                       onClick={() => onToggleLaunchOnStartup(!systemSettings.launchOnStartup)}
                       className={`shrink-0 inline-flex items-center gap-1.5 border px-2.5 py-1 font-mono text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer ${
                         systemSettings.launchOnStartup
-                          ? 'border-[#2eb846] bg-[#2eb846]/10 text-[#0a4a1c]'
-                          : 'border-zinc-300 bg-white text-zinc-500 hover:bg-zinc-100'
+                          ? 'border-[#2eb846] bg-[#2eb846]/10 text-[#19712a]'
+                          : 'border-zinc-300 bg-[#fafafb] text-zinc-600 hover:bg-zinc-100'
                       }`}
                     >
                       <span
@@ -493,12 +505,12 @@ export const TopNavbar = memo(function TopNavbar({
                     </button>
                   </div>
 
-                  <div className="flex items-start justify-between gap-3 border border-zinc-200 bg-zinc-50/70 p-2.5">
+                  <div className="flex items-start justify-between gap-3 border border-zinc-200/90 bg-[#f3f3f6]/80 p-2.5">
                     <div className="min-w-0">
-                      <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-zinc-900">
+                      <p className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#18181b]">
                         USB Tether Guard
                       </p>
-                      <p className="text-[11px] text-zinc-500 leading-snug mt-0.5">
+                      <p className="text-[11px] text-zinc-600 leading-snug mt-0.5">
                         Blocks Windows internet routing over Android USB Tethering.
                       </p>
                     </div>
@@ -512,7 +524,7 @@ export const TopNavbar = memo(function TopNavbar({
                             .catch(() => {})
                             .finally(() => setGuardBusy(null));
                         }}
-                        className="shrink-0 inline-flex items-center border border-zinc-300 bg-white px-2 py-1 font-mono text-[9px] font-bold uppercase tracking-wider text-red-600 hover:border-red-600 hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
+                        className="shrink-0 inline-flex items-center border border-zinc-300 bg-[#fafafb] px-2 py-1 font-mono text-[9px] font-bold uppercase tracking-wider text-red-700 hover:border-red-600 hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
                       >
                         {guardBusy === 'uninstall' ? '...' : 'UNINSTALL'}
                       </button>
@@ -526,15 +538,15 @@ export const TopNavbar = memo(function TopNavbar({
                             .catch(() => {})
                             .finally(() => setGuardBusy(null));
                         }}
-                        className="shrink-0 inline-flex items-center border border-zinc-900 bg-zinc-900 px-2 py-1 font-mono text-[9px] font-bold uppercase tracking-wider text-white hover:bg-zinc-800 transition-colors cursor-pointer disabled:opacity-50"
+                        className="shrink-0 inline-flex items-center border border-[#18181b] bg-[#18181b] px-2 py-1 font-mono text-[9px] font-bold uppercase tracking-wider text-[#fafafb] hover:bg-zinc-800 transition-colors cursor-pointer disabled:opacity-50"
                       >
                         {guardBusy === 'install' ? '...' : 'INSTALL'}
                       </button>
                     )}
                   </div>
 
-                  <div className="pt-1 border-t border-zinc-200 space-y-2">
-                    <p className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-zinc-900 pt-1">
+                  <div className="pt-1 border-t border-zinc-200/90 space-y-2">
+                    <p className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-[#18181b] pt-1">
                       // SUPPORT_&_UPDATES
                     </p>
                     <div className="grid grid-cols-2 gap-1.5">
@@ -544,10 +556,10 @@ export const TopNavbar = memo(function TopNavbar({
                         onClick={() => void handleCopyDiagnostics()}
                         className={`inline-flex items-center justify-center gap-1.5 h-8 px-2 border font-mono text-[9px] font-bold uppercase tracking-wider transition-colors cursor-pointer disabled:opacity-50 ${
                           diagStatus === 'copied'
-                            ? 'border-[#2eb846] bg-[#2eb846]/10 text-[#0a4a1c]'
+                            ? 'border-[#2eb846] bg-[#2eb846]/10 text-[#19712a]'
                             : diagStatus === 'error'
                             ? 'border-red-400 bg-red-50 text-red-700'
-                            : 'border-zinc-300 bg-white text-zinc-800 hover:bg-zinc-900 hover:text-white hover:border-zinc-900'
+                            : 'border-zinc-300 bg-[#fafafb] text-[#27272a] hover:bg-[#18181b] hover:text-[#fafafb] hover:border-[#18181b]'
                         }`}
                       >
                         {diagStatus === 'copied' ? (
@@ -569,7 +581,7 @@ export const TopNavbar = memo(function TopNavbar({
                         type="button"
                         disabled={checkingUpdates}
                         onClick={() => void handleCheckUpdates()}
-                        className="inline-flex items-center justify-center gap-1.5 h-8 px-2 border border-zinc-300 bg-white font-mono text-[9px] font-bold uppercase tracking-wider text-zinc-800 hover:bg-zinc-900 hover:text-white hover:border-zinc-900 transition-colors cursor-pointer disabled:opacity-50"
+                        className="inline-flex items-center justify-center gap-1.5 h-8 px-2 border border-zinc-300 bg-[#fafafb] font-mono text-[9px] font-bold uppercase tracking-wider text-[#27272a] hover:bg-[#18181b] hover:text-[#fafafb] hover:border-[#18181b] transition-colors cursor-pointer disabled:opacity-50"
                       >
                         <RefreshCw
                           size={11}
@@ -580,15 +592,15 @@ export const TopNavbar = memo(function TopNavbar({
                       </button>
                     </div>
 
-                    {updateResult && (
+                    {updateResult ? (
                       <div
                         role="status"
                         className={`border px-2.5 py-2 font-mono text-[10px] leading-snug ${
                           updateResult.error
                             ? 'border-amber-300 bg-amber-50/80 text-amber-900'
                             : updateResult.update_available && updateResult.latest_version
-                            ? 'border-[#2eb846]/60 bg-[#2eb846]/10 text-[#0a4a1c]'
-                            : 'border-zinc-200 bg-zinc-50 text-zinc-700'
+                            ? 'border-[#2eb846]/60 bg-[#2eb846]/10 text-[#19712a]'
+                            : 'border-zinc-200 bg-[#f3f3f6] text-zinc-700'
                         }`}
                       >
                         {updateResult.error ? (
@@ -603,17 +615,17 @@ export const TopNavbar = memo(function TopNavbar({
                                 href={updateResult.release_url}
                                 target="_blank"
                                 rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 font-bold underline hover:text-zinc-900 shrink-0"
+                                className="inline-flex items-center gap-1 font-bold underline hover:text-[#18181b] shrink-0"
                               >
                                 RELEASE
                                 <ExternalLink size={10} aria-hidden="true" />
                               </a>
                             </div>
-                            {updateResult.release_notes_preview && (
+                            {updateResult.release_notes_preview ? (
                               <p className="text-[9px] text-zinc-700 line-clamp-2 font-sans">
                                 {updateResult.release_notes_preview}
                               </p>
-                            )}
+                            ) : null}
                           </div>
                         ) : (
                           <span className="font-bold text-[#1d7a2e]">
@@ -621,7 +633,7 @@ export const TopNavbar = memo(function TopNavbar({
                           </span>
                         )}
                       </div>
-                    )}
+                    ) : null}
                   </div>
 
                   <div className="pt-1 flex items-center gap-2">
@@ -631,7 +643,7 @@ export const TopNavbar = memo(function TopNavbar({
                         setInfoOpen(false);
                         onHideToTray();
                       }}
-                      className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 px-2.5 border border-zinc-300 bg-white font-mono text-[10px] font-bold uppercase tracking-wider text-zinc-800 hover:bg-zinc-900 hover:text-white hover:border-zinc-900 transition-colors cursor-pointer"
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 h-8 px-2.5 border border-zinc-300 bg-[#fafafb] font-mono text-[10px] font-bold uppercase tracking-wider text-[#27272a] hover:bg-[#18181b] hover:text-[#fafafb] hover:border-[#18181b] transition-colors cursor-pointer"
                     >
                       <EyeOff size={12} aria-hidden="true" />
                       HIDE TO TRAY
@@ -643,7 +655,7 @@ export const TopNavbar = memo(function TopNavbar({
                         setInfoOpen(false);
                         onDisconnect();
                       }}
-                      className="inline-flex items-center justify-center gap-1.5 h-8 px-3 border border-red-200 bg-white font-mono text-[10px] font-bold uppercase tracking-wider text-red-600 hover:bg-red-600 hover:text-white hover:border-red-600 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      className="inline-flex items-center justify-center gap-1.5 h-8 px-3 border border-red-300/90 bg-[#fafafb] font-mono text-[10px] font-bold uppercase tracking-wider text-red-700 hover:bg-red-600 hover:text-[#fafafb] hover:border-red-600 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <Power size={12} aria-hidden="true" />
                       DROP
@@ -651,7 +663,7 @@ export const TopNavbar = memo(function TopNavbar({
                   </div>
                 </div>
               </div>
-            )}
+            ) : null}
           </div>
         </div>
       </div>

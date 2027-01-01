@@ -2,7 +2,9 @@ package com.nectada.ui
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.graphics.BitmapFactory
 import android.os.Build
+import android.util.Base64
 import android.view.Display
 import android.view.HapticFeedbackConstants
 import android.view.WindowManager
@@ -10,6 +12,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +26,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -51,10 +55,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -85,6 +91,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private const val DOCK_WINDOW_BG_ARGB: Int = 0xFF0A0A0D.toInt()
+private const val SECTION_EDIT_LONG_PRESS_MS: Long = 580L
+
+private val PressedGreenSurface = Color(0xFF132A18)
+private val PressedYellowSurface = Color(0xFF28200A)
+private val PressedGoldSurface = Color(0xFF251F0D)
+private val MEDIA_WAVEFORM_BARS = floatArrayOf(0.42f, 0.92f, 0.60f, 0.78f)
+
 private enum class DockTab(val label: String, val subtitle: String) {
     DECK("DECK", "TOUCH BAR"),
     HD2("HD2", "STRATAGEMS"),
@@ -92,66 +106,14 @@ private enum class DockTab(val label: String, val subtitle: String) {
     DISPLAY("DISPLAY", "EXTENDED SCREEN")
 }
 
-private enum class DockBrightness(val label: String, val screenBrightness: Float) {
-    DIM("DIM", 0.08f),
-    MID("MID", 0.22f),
-    HIGH("BRIGHT", 0.45f);
-
-    fun next(): DockBrightness = when (this) {
-        DIM -> MID
-        MID -> HIGH
-        HIGH -> DIM
-    }
-}
-
-private enum class BurnInSleepTimeout(val label: String, val sleepMs: Long?) {
-    SEC_30("30S", 30_000L),
-    SEC_60("60S", 60_000L),
-    MIN_2("2M", 120_000L),
-    STAY_ON("STAY", null);
-
-    fun next(): BurnInSleepTimeout = when (this) {
-        SEC_30 -> SEC_60
-        SEC_60 -> MIN_2
-        MIN_2 -> STAY_ON
-        STAY_ON -> SEC_30
-    }
-}
-
-private object DockOledColors {
-    val Canvas = Color(0xFF000000)
-    val Border = Color(0xFF222228)
-    val BorderPressed = Color(0xFF52525B)
-    val BorderLive = Color(0xFF1A4D26)
-    val BorderAmber = Color(0xFF5A370D)
-    val SurfacePressed = Color(0xFF101014)
-    val SurfaceLive = Color(0xFF07140A)
-    val SurfaceAmber = Color(0xFF140D04)
-    val InkPrimary = Color(0xFFA1A1AA)
-    val InkStrong = Color(0xFFD4D4D8)
-    val InkMuted = Color(0xFF52525B)
-    val LiveGreen = Color(0xFF239E3B)
-    val Amber = Color(0xFFD97706)
-    val Gold = Color(0xFFC9B269)
-    val GoldBorder = Color(0xFF5A4E27)
-    val GoldSurface = Color(0xFF141106)
-    val Cyan = Color(0xFF49ADC9)
-    val CyanBorder = Color(0xFF1F4B58)
-    val CyanSurface = Color(0xFF061317)
-    val OffDot = Color(0xFF32323A)
-}
-
 /**
- * Rotation-adaptive OLED Dock Mode inspired by the MacBook Pro Touch Bar:
- * - Multi-layer OLED burn-in protection:
- *   1. Auto-dim -> pure #000000 deep sleep (0 lit pixels) with 1-tap safe wake
- *   2. Dim-by-default luminance (DIM / MID / BRIGHT)
- *   3. Hairline-only monochrome palette (no solid bright white/blue fills)
- *   4. Continuous orbital pixel drift (±6 dp every 45 s while awake)
- * - Live SMTC Media control + Now Playing (Spotify, YouTube, YouTube Music)
- * - Live Windows Clipboard preview (with privacy mask & password-manager protection)
- * - Bidirectionally synced NectAda hardware toggles (MIC, SPK, CAM, TORCH, LENS)
- * - Native Touch Bar Windows quick actions (ESC, SNIP, TASK, EMOJI, DESK, LOCK)
+ * Landscape architectural OLED Dock Mode:
+ * - Softened eye-friendly charcoal palette (`DockDarkColors`) with HYDE overflowing frames & Bayer dither
+ * - Always-stay wake lock (`FLAG_KEEP_SCREEN_ON`) following system brightness + subtle 8-point orbital pixel drift
+ * - Live SMTC Media control with album/video artwork thumbnail
+ * - Live Windows Clipboard preview (text + copied image preview, privacy mask & secret protection)
+ * - 2-row Audio / Camera I/O hardware controls + customizable Quick Macros (long-press any card to rearrange)
+ * - Helldivers 2 Stratagem Grid + Arrow Pad mode, KB+Pad HID mode, and Brand Green Extended Display mode
  */
 @Composable
 fun OledDockOverlay(
@@ -166,7 +128,7 @@ fun OledDockOverlay(
     onHidMouseWheel: (Int, Int) -> Unit,
     onHidKey: (Int, Boolean, Boolean) -> Unit,
     onHidReleaseAll: () -> Unit,
-    onInputText: (String) -> Unit,
+    @Suppress("UNUSED_PARAMETER") onInputText: (String) -> Unit,
     onRequestDisplayKeyframe: () -> Unit,
     onSetDisplayActive: (Boolean) -> Unit,
     onExit: () -> Unit
@@ -180,17 +142,14 @@ fun OledDockOverlay(
     var deckEditing by remember { mutableStateOf(false) }
     var inputConfig by remember { mutableStateOf(InputPadPrefsStore.load(context)) }
     var inputEditing by remember { mutableStateOf(false) }
-    var inputImeOpen by remember { mutableStateOf(false) }
     var inputTuningOpen by remember { mutableStateOf(false) }
     var hd2UseArrows by remember { mutableStateOf(Hd2LoadoutStore.loadUseArrows(context)) }
+    var hd2ManualMode by remember { mutableStateOf(false) }
     var hd2LoadoutIds by remember { mutableStateOf(Hd2LoadoutStore.loadLoadoutIds(context)) }
     val hd2Loadout = remember(hd2LoadoutIds) { Hd2StratagemCatalog.resolveLoadout(hd2LoadoutIds) }
     var hd2Editing by remember { mutableStateOf(false) }
     var hd2ActiveStratagem by remember { mutableStateOf<Hd2StratagemDef?>(null) }
     var hd2TransmitTick by remember { mutableIntStateOf(0) }
-
-    var brightness by remember { mutableStateOf(DockBrightness.DIM) }
-    var sleepTimeout by remember { mutableStateOf(BurnInSleepTimeout.SEC_60) }
     var maskClipboard by remember { mutableStateOf(false) }
 
     LaunchedEffect(hd2TransmitTick) {
@@ -199,46 +158,12 @@ fun OledDockOverlay(
         hd2ActiveStratagem = null
     }
 
-    // Burn-in protection timers: activityTick resets on every touch.
-    var activityTick by remember { mutableIntStateOf(0) }
-    var isSoftDimmed by remember { mutableStateOf(false) }
-    var isDeepSleeping by remember { mutableStateOf(false) }
-
     val isLiveDisplayStreaming = activeTab == DockTab.DISPLAY && state.isLinked && state.display.active
 
-    LaunchedEffect(
-        activityTick,
-        sleepTimeout,
-        hd2Editing,
-        deckEditing,
-        inputEditing,
-        inputImeOpen,
-        inputTuningOpen,
-        isLiveDisplayStreaming
-    ) {
-        isSoftDimmed = false
-        isDeepSleeping = false
-        if (hd2Editing || deckEditing || inputEditing || inputImeOpen || inputTuningOpen || isLiveDisplayStreaming) {
-            return@LaunchedEffect
-        }
-        val totalMs = sleepTimeout.sleepMs ?: return@LaunchedEffect
-        val softDimMs = minOf(20_000L, totalMs / 2L)
-        delay(softDimMs)
-        isSoftDimmed = true
-        delay((totalMs - softDimMs).coerceAtLeast(1_000L))
-        isDeepSleeping = true
-    }
-
-    LaunchedEffect(isDeepSleeping) {
-        if (isDeepSleeping) {
-            onHidReleaseAll()
-        }
-    }
-
-    // Subtle 8-point orbital pixel drift (±6 dp every 45 s) while awake to prevent hairline burn-in.
+    // Subtle passive 8-point orbital pixel drift (±5 dp every 45 s) when not streaming Display.
     var driftIndex by remember { mutableIntStateOf(0) }
-    LaunchedEffect(isDeepSleeping) {
-        if (isDeepSleeping) return@LaunchedEffect
+    LaunchedEffect(isLiveDisplayStreaming) {
+        if (isLiveDisplayStreaming) return@LaunchedEffect
         while (true) {
             delay(45_000L)
             driftIndex = (driftIndex + 1) % 8
@@ -247,13 +172,13 @@ fun OledDockOverlay(
     val driftOffsets = remember {
         listOf(
             0f to 0f,
-            4f to 2f,
-            6f to 0f,
-            4f to -3f,
-            0f to -5f,
-            -4f to -3f,
-            -6f to 0f,
-            -4f to 3f
+            3.5f to 2f,
+            5f to 0f,
+            3.5f to -2f,
+            0f to -3.5f,
+            -3.5f to -2f,
+            -5f to 0f,
+            -3.5f to 2f
         )
     }
     val (driftX, driftY) = driftOffsets[driftIndex]
@@ -267,21 +192,11 @@ fun OledDockOverlay(
         }
     }
 
-    val contentAlpha by animateFloatAsState(
-        targetValue = when {
-            isDeepSleeping -> 0f
-            isSoftDimmed -> 0.34f
-            else -> 1f
-        },
-        animationSpec = tween(durationMillis = if (isDeepSleeping) 550 else 220),
-        label = "dockOledAlpha"
-    )
-
-    // Keep brightness & refresh rate synced:
-    // - Live Extended Display: normal brightness + 60 Hz (or user Hz)
-    // - KB+PAD mode: dim OLED luminance + user-selected touchpad Hz (60/90/120/MAX) for smooth cursor
-    // - Static Deck/HD2 modes: dim OLED luminance + minimum refresh rate for battery & burn-in safety
-    LaunchedEffect(activity, brightness, isDeepSleeping, isLiveDisplayStreaming, activeTab, inputConfig.touchpadHz) {
+    // Always follow phone's system brightness and tune refresh rate per active mode:
+    // - KB+PAD: user-selected touchpad Hz (60/90/120/MAX)
+    // - Live Extended Display: 60 Hz match
+    // - Static Deck / HD2 / Display standby: minimum refresh rate for battery efficiency
+    LaunchedEffect(activity, isLiveDisplayStreaming, activeTab, inputConfig.touchpadHz) {
         val window = activity?.window ?: return@LaunchedEffect
         val display: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             activity.display ?: view.display
@@ -298,7 +213,6 @@ fun OledDockOverlay(
         }
         val modePool: List<Display.Mode>? = sameResModes?.takeIf { it.isNotEmpty() } ?: supportedModes
         val targetMode = when {
-            isDeepSleeping -> modePool?.minByOrNull { it.refreshRate }
             activeTab == DockTab.INPUT -> {
                 when (val hz = inputConfig.touchpadHz) {
                     TouchpadHzMode.MAX -> modePool?.maxByOrNull { it.refreshRate }
@@ -309,11 +223,7 @@ fun OledDockOverlay(
             else -> modePool?.minByOrNull { it.refreshRate }
         }
         window.attributes = window.attributes.apply {
-            screenBrightness = when {
-                isLiveDisplayStreaming -> WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                isDeepSleeping -> 0.01f
-                else -> brightness.screenBrightness
-            }
+            screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
             if (targetMode != null) {
                 preferredDisplayModeId = targetMode.modeId
                 preferredRefreshRate = targetMode.refreshRate
@@ -321,7 +231,7 @@ fun OledDockOverlay(
         }
     }
 
-    // Immersive OLED landscape-only window setup + clean teardown on exit.
+    // Immersive landscape-only window setup + clean teardown on exit.
     DisposableEffect(activity, view) {
         val window = activity?.window
         val prevOrientation =
@@ -331,6 +241,7 @@ fun OledDockOverlay(
             window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         val prevDisplayModeId = window?.attributes?.preferredDisplayModeId ?: 0
         val prevRefreshRate = window?.attributes?.preferredRefreshRate ?: 0f
+        val prevDecorBackground = window?.decorView?.background
         @Suppress("DEPRECATION")
         val prevNavColor = window?.navigationBarColor ?: android.graphics.Color.TRANSPARENT
         @Suppress("DEPRECATION")
@@ -371,17 +282,17 @@ fun OledDockOverlay(
 
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             WindowCompat.setDecorFitsSystemWindows(window, false)
-            window.decorView.setBackgroundColor(android.graphics.Color.BLACK)
+            window.decorView.setBackgroundColor(DOCK_WINDOW_BG_ARGB)
             @Suppress("DEPRECATION")
-            window.navigationBarColor = android.graphics.Color.BLACK
+            window.navigationBarColor = DOCK_WINDOW_BG_ARGB
             @Suppress("DEPRECATION")
-            window.statusBarColor = android.graphics.Color.BLACK
+            window.statusBarColor = DOCK_WINDOW_BG_ARGB
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 window.isNavigationBarContrastEnforced = false
                 window.isStatusBarContrastEnforced = false
             }
             window.attributes = window.attributes.apply {
-                screenBrightness = brightness.screenBrightness
+                screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 if (lowestMode != null) {
                     preferredDisplayModeId = lowestMode.modeId
                     preferredRefreshRate = lowestMode.refreshRate
@@ -407,6 +318,7 @@ fun OledDockOverlay(
                 val controller = WindowCompat.getInsetsController(window, view)
                 controller.show(WindowInsetsCompat.Type.systemBars())
                 WindowCompat.setDecorFitsSystemWindows(window, true)
+                window.decorView.background = prevDecorBackground
                 @Suppress("DEPRECATION")
                 window.navigationBarColor = prevNavColor
                 @Suppress("DEPRECATION")
@@ -429,19 +341,19 @@ fun OledDockOverlay(
     }
 
     BackHandler {
-        if (inputImeOpen) {
-            inputImeOpen = false
-        } else if (inputTuningOpen) {
-            inputTuningOpen = false
-        } else if (inputEditing) {
-            inputEditing = false
-        } else if (deckEditing) {
-            deckEditing = false
-        } else if (hd2Editing) {
-            hd2Editing = false
-        } else {
-            onHidReleaseAll()
-            onExit()
+        when {
+            inputTuningOpen -> inputTuningOpen = false
+            inputEditing -> inputEditing = false
+            deckEditing -> deckEditing = false
+            hd2Editing -> hd2Editing = false
+            activeTab == DockTab.HD2 && hd2ManualMode -> {
+                onHidReleaseAll()
+                hd2ManualMode = false
+            }
+            else -> {
+                onHidReleaseAll()
+                onExit()
+            }
         }
     }
 
@@ -458,21 +370,18 @@ fun OledDockOverlay(
     }
 
     fun selectTab(next: DockTab) {
-        activityTick++
         view.performNectAdaTapHaptic()
-        if (activeTab == DockTab.INPUT && next != DockTab.INPUT) {
+        if ((activeTab == DockTab.INPUT || activeTab == DockTab.HD2) && next != activeTab) {
             onHidReleaseAll()
         }
         hd2Editing = false
         deckEditing = false
         inputEditing = false
-        inputImeOpen = false
         inputTuningOpen = false
         activeTab = next
     }
 
     fun fireAction(action: DockAction) {
-        activityTick++
         if (!state.isLinked) {
             view.performNectAdaRejectHaptic()
             return
@@ -482,7 +391,6 @@ fun OledDockOverlay(
     }
 
     fun fireCustomMacro(button: DockMacroButton) {
-        activityTick++
         if (!state.isLinked) {
             view.performNectAdaRejectHaptic()
             return
@@ -500,22 +408,18 @@ fun OledDockOverlay(
         }
     }
 
+    fun exitDock() {
+        view.performNectAdaTapHaptic()
+        onHidReleaseAll()
+        onExit()
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(DockOledColors.Canvas)
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                        if (event.changes.any { it.pressed }) {
-                            activityTick++
-                        }
-                    }
-                }
-            }
+            .background(DockDarkColors.Canvas)
     ) {
-        BoxWithConstraints(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .then(
@@ -524,11 +428,10 @@ fun OledDockOverlay(
                     } else {
                         Modifier
                             .displayCutoutPadding()
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp)
                             .offset { IntOffset(driftX.dp.roundToPx(), driftY.dp.roundToPx()) }
                     }
                 )
-                .graphicsLayer { alpha = contentAlpha }
         ) {
             val dock = state.dock
 
@@ -542,58 +445,69 @@ fun OledDockOverlay(
                                 state = state,
                                 clockText = clockText,
                                 activeTab = DockTab.HD2,
-                                brightness = brightness,
-                                sleepTimeout = sleepTimeout,
-                                compact = false,
-                                deckEditing = false,
-                                onEscape = { fireAction(DockAction.KEY_ESCAPE) },
+                                editing = hd2Editing,
                                 onSelectTab = ::selectTab,
-                                onToggleDeckEdit = null,
-                                onCycleBrightness = {
-                                    activityTick++
-                                    view.performNectAdaTapHaptic()
-                                    brightness = brightness.next()
+                                onDoneEditing = {
+                                    view.performNectAdaConfirmHaptic()
+                                    hd2Editing = false
                                 },
-                                onCycleSleep = {
-                                    activityTick++
-                                    view.performNectAdaTapHaptic()
-                                    sleepTimeout = sleepTimeout.next()
-                                },
-                                onExit = {
-                                    view.performNectAdaTapHaptic()
-                                    onHidReleaseAll()
-                                    onExit()
+                                onExit = ::exitDock,
+                                extraControls = {
+                                    MiniDockButton(
+                                        label = "ARROW PAD",
+                                        enabled = true,
+                                        selected = hd2ManualMode,
+                                        accentGold = hd2ManualMode,
+                                        onClick = {
+                                            view.performNectAdaTapHaptic()
+                                            if (hd2ManualMode) {
+                                                onHidReleaseAll()
+                                            }
+                                            hd2Editing = false
+                                            hd2ManualMode = !hd2ManualMode
+                                        }
+                                    )
+                                    MiniDockButton(
+                                        label = if (hd2UseArrows) "ARROWS" else "WASD",
+                                        enabled = true,
+                                        onClick = {
+                                            view.performNectAdaTapHaptic()
+                                            val next = !hd2UseArrows
+                                            hd2UseArrows = next
+                                            Hd2LoadoutStore.saveUseArrows(context, next)
+                                        }
+                                    )
+                                    MiniDockButton(
+                                        label = "CHANGE STRATAGEM",
+                                        enabled = true,
+                                        selected = hd2Editing,
+                                        accentGold = hd2Editing,
+                                        onClick = {
+                                            view.performNectAdaTapHaptic()
+                                            if (hd2ManualMode) {
+                                                onHidReleaseAll()
+                                                hd2ManualMode = false
+                                            }
+                                            hd2Editing = !hd2Editing
+                                        }
+                                    )
                                 }
                             )
                         },
                         loadout = hd2Loadout,
                         useArrows = hd2UseArrows,
+                        manualPadMode = hd2ManualMode,
                         activeStratagemId = hd2ActiveStratagem?.id,
                         editing = hd2Editing,
-                        onToggleInputMode = {
-                            activityTick++
-                            view.performNectAdaTapHaptic()
-                            val next = !hd2UseArrows
-                            hd2UseArrows = next
-                            Hd2LoadoutStore.saveUseArrows(context, next)
-                        },
-                        onOpenEditor = {
-                            activityTick++
-                            view.performNectAdaTapHaptic()
-                            hd2Editing = true
-                        },
                         onCloseEditor = {
-                            activityTick++
                             view.performNectAdaConfirmHaptic()
                             hd2Editing = false
                         },
                         onSaveLoadoutIds = { ids ->
-                            activityTick++
                             hd2LoadoutIds = ids
                             Hd2LoadoutStore.saveLoadoutIds(context, ids)
                         },
                         onFireStratagem = { strat ->
-                            activityTick++
                             if (!state.isLinked) {
                                 view.performNectAdaRejectHaptic()
                                 return@Hd2StratagemDeckSection
@@ -602,7 +516,10 @@ fun OledDockOverlay(
                             hd2ActiveStratagem = strat
                             hd2TransmitTick++
                             onRunStratagem(strat.sequence, hd2UseArrows)
-                        }
+                        },
+                        onHidKey = onHidKey,
+                        onHidReleaseAll = onHidReleaseAll,
+                        onActivity = {}
                     )
                 }
 
@@ -614,67 +531,48 @@ fun OledDockOverlay(
                                 state = state,
                                 clockText = clockText,
                                 activeTab = DockTab.INPUT,
-                                brightness = brightness,
-                                sleepTimeout = sleepTimeout,
-                                compact = false,
-                                deckEditing = inputEditing,
-                                onEscape = { fireAction(DockAction.KEY_ESCAPE) },
+                                editing = inputEditing,
                                 onSelectTab = ::selectTab,
-                                onToggleDeckEdit = {
-                                    activityTick++
+                                onDoneEditing = {
                                     view.performNectAdaConfirmHaptic()
-                                    inputImeOpen = false
-                                    inputTuningOpen = false
-                                    inputEditing = !inputEditing
+                                    inputEditing = false
                                 },
-                                onCycleBrightness = {
-                                    activityTick++
-                                    view.performNectAdaTapHaptic()
-                                    brightness = brightness.next()
-                                },
-                                onCycleSleep = {
-                                    activityTick++
-                                    view.performNectAdaTapHaptic()
-                                    sleepTimeout = sleepTimeout.next()
-                                },
-                                onExit = {
-                                    view.performNectAdaTapHaptic()
-                                    onHidReleaseAll()
-                                    onExit()
+                                onExit = ::exitDock,
+                                extraControls = {
+                                    MiniDockButton(
+                                        label = if (inputTuningOpen) "TUNE*" else "TUNE",
+                                        enabled = true,
+                                        selected = inputTuningOpen,
+                                        accentGold = inputTuningOpen,
+                                        onClick = {
+                                            view.performNectAdaTapHaptic()
+                                            if (!inputTuningOpen) {
+                                                inputEditing = false
+                                            }
+                                            inputTuningOpen = !inputTuningOpen
+                                        }
+                                    )
                                 }
                             )
                         },
                         config = inputConfig,
                         editing = inputEditing,
-                        imeOpen = inputImeOpen,
                         tuningOpen = inputTuningOpen,
+                        onEnterEditing = {
+                            view.performNectAdaConfirmHaptic()
+                            inputTuningOpen = false
+                            inputEditing = true
+                        },
                         onUpdateConfig = ::updateInputConfig,
                         onResetLayout = {
                             inputConfig = InputPadPrefsStore.resetLayout(context, inputConfig)
                         },
-                        onToggleIme = { open ->
-                            activityTick++
-                            if (open) {
-                                inputEditing = false
-                                inputTuningOpen = false
-                            }
-                            inputImeOpen = open
-                        },
-                        onToggleTuning = {
-                            activityTick++
-                            if (!inputTuningOpen) {
-                                inputEditing = false
-                                inputImeOpen = false
-                            }
-                            inputTuningOpen = !inputTuningOpen
-                        },
-                        onActivity = { activityTick++ },
+                        onActivity = {},
                         onHidMouseMove = onHidMouseMove,
                         onHidMouseButton = onHidMouseButton,
                         onHidMouseWheel = onHidMouseWheel,
                         onHidKey = onHidKey,
-                        onHidReleaseAll = onHidReleaseAll,
-                        onInputText = onInputText
+                        onHidReleaseAll = onHidReleaseAll
                     )
                 }
 
@@ -686,28 +584,9 @@ fun OledDockOverlay(
                                 state = state,
                                 clockText = clockText,
                                 activeTab = DockTab.DISPLAY,
-                                brightness = brightness,
-                                sleepTimeout = sleepTimeout,
-                                compact = false,
-                                deckEditing = false,
-                                onEscape = { fireAction(DockAction.KEY_ESCAPE) },
+                                editing = false,
                                 onSelectTab = ::selectTab,
-                                onToggleDeckEdit = null,
-                                onCycleBrightness = {
-                                    activityTick++
-                                    view.performNectAdaTapHaptic()
-                                    brightness = brightness.next()
-                                },
-                                onCycleSleep = {
-                                    activityTick++
-                                    view.performNectAdaTapHaptic()
-                                    sleepTimeout = sleepTimeout.next()
-                                },
-                                onExit = {
-                                    view.performNectAdaTapHaptic()
-                                    onHidReleaseAll()
-                                    onExit()
-                                }
+                                onExit = ::exitDock
                             )
                         },
                         modeDropdown = {
@@ -726,11 +605,7 @@ fun OledDockOverlay(
                         onHidReleaseAll = onHidReleaseAll,
                         onRequestKeyframe = onRequestDisplayKeyframe,
                         onSetDisplayActive = onSetDisplayActive,
-                        onExit = {
-                            view.performNectAdaTapHaptic()
-                            onHidReleaseAll()
-                            onExit()
-                        }
+                        onExit = ::exitDock
                     )
                 }
 
@@ -742,62 +617,31 @@ fun OledDockOverlay(
                         editing = deckEditing,
                         clockText = clockText,
                         activeTab = activeTab,
-                        brightness = brightness,
-                        sleepTimeout = sleepTimeout,
                         maskClipboard = maskClipboard,
                         onSelectTab = ::selectTab,
-                        onToggleEditing = {
-                            activityTick++
+                        onEnterEditing = {
                             view.performNectAdaConfirmHaptic()
-                            deckEditing = !deckEditing
+                            deckEditing = true
+                        },
+                        onDoneEditing = {
+                            view.performNectAdaConfirmHaptic()
+                            deckEditing = false
                         },
                         onUpdateLayout = ::updateDeckLayout,
                         onResetLayout = {
-                            activityTick++
                             view.performNectAdaConfirmHaptic()
                             deckLayout = DockLayoutStore.reset(context)
                         },
-                        onCycleBrightness = {
-                            activityTick++
-                            view.performNectAdaTapHaptic()
-                            brightness = brightness.next()
-                        },
-                        onCycleSleep = {
-                            activityTick++
-                            view.performNectAdaTapHaptic()
-                            sleepTimeout = sleepTimeout.next()
-                        },
                         onToggleMaskClipboard = {
-                            activityTick++
                             view.performNectAdaTapHaptic()
                             maskClipboard = !maskClipboard
                         },
                         onAction = ::fireAction,
                         onMacroTap = ::fireCustomMacro,
-                        onExit = {
-                            view.performNectAdaTapHaptic()
-                            onHidReleaseAll()
-                            onExit()
-                        }
+                        onExit = ::exitDock
                     )
                 }
             }
-        }
-
-        // Pure #000000 sleep wake-shield: absorbs the wake tap so it never fires a button underneath.
-        if (isDeepSleeping) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(DockOledColors.Canvas)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {
-                        view.performNectAdaTapHaptic()
-                        activityTick++
-                    }
-            )
         }
     }
 }
@@ -810,15 +654,12 @@ private fun LandscapeDockLayout(
     editing: Boolean,
     clockText: String,
     activeTab: DockTab,
-    brightness: DockBrightness,
-    sleepTimeout: BurnInSleepTimeout,
     maskClipboard: Boolean,
     onSelectTab: (DockTab) -> Unit,
-    onToggleEditing: () -> Unit,
+    onEnterEditing: () -> Unit,
+    onDoneEditing: () -> Unit,
     onUpdateLayout: (DockLayoutConfig) -> Unit,
     onResetLayout: () -> Unit,
-    onCycleBrightness: () -> Unit,
-    onCycleSleep: () -> Unit,
     onToggleMaskClipboard: () -> Unit,
     onAction: (DockAction) -> Unit,
     onMacroTap: (DockMacroButton) -> Unit,
@@ -841,28 +682,21 @@ private fun LandscapeDockLayout(
 
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(if (editing) 4.dp else 8.dp)
+        verticalArrangement = Arrangement.spacedBy(if (editing) 6.dp else 10.dp)
     ) {
         DockTopBar(
             state = state,
             clockText = clockText,
             activeTab = activeTab,
-            brightness = brightness,
-            sleepTimeout = sleepTimeout,
-            compact = false,
-            deckEditing = editing,
-            onEscape = { onAction(DockAction.KEY_ESCAPE) },
+            editing = editing,
             onSelectTab = onSelectTab,
-            onToggleDeckEdit = onToggleEditing,
-            onCycleBrightness = onCycleBrightness,
-            onCycleSleep = onCycleSleep,
+            onDoneEditing = onDoneEditing,
             onExit = onExit
         )
 
         if (editing) {
             DeckLayoutEditBanner(
                 hiddenSections = layout.hiddenSections,
-                compact = false,
                 onRestoreSection = { id ->
                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                     onUpdateLayout(layout.toggleVisibility(id))
@@ -888,6 +722,7 @@ private fun LandscapeDockLayout(
                     isDropTarget = isDropTarget,
                     dragOffset = if (isDragging) dragOffset else Offset.Zero,
                     canHide = canHide,
+                    onEnterEditing = onEnterEditing,
                     onHide = {
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                         onUpdateLayout(currentLayout.toggleVisibility(sectionId))
@@ -979,7 +814,7 @@ private fun LandscapeDockLayout(
                                 }
                             )
                         } else {
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                         }
                         renderLandscapeSlot(
                             topRow[1],
@@ -1002,7 +837,7 @@ private fun LandscapeDockLayout(
                         }
                     )
                 } else {
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                 }
             }
 
@@ -1039,7 +874,7 @@ private fun LandscapeDockLayout(
                                 }
                             )
                         } else {
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                         }
                         renderLandscapeSlot(
                             bottomRow[1],
@@ -1047,171 +882,6 @@ private fun LandscapeDockLayout(
                                 .weight(1f - layout.landscapeBottomColSplit)
                                 .fillMaxHeight()
                         )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun PortraitDockLayout(
-    state: LinkUiState,
-    dock: DockUiState,
-    layout: DockLayoutConfig,
-    editing: Boolean,
-    clockText: String,
-    activeTab: DockTab,
-    brightness: DockBrightness,
-    sleepTimeout: BurnInSleepTimeout,
-    maskClipboard: Boolean,
-    onSelectTab: (DockTab) -> Unit,
-    onToggleEditing: () -> Unit,
-    onUpdateLayout: (DockLayoutConfig) -> Unit,
-    onResetLayout: () -> Unit,
-    onCycleBrightness: () -> Unit,
-    onCycleSleep: () -> Unit,
-    onToggleMaskClipboard: () -> Unit,
-    onAction: (DockAction) -> Unit,
-    onMacroTap: (DockMacroButton) -> Unit,
-    onExit: () -> Unit
-) {
-    val view = LocalView.current
-    val sectionRects = remember { mutableStateMapOf<DockSectionId, Rect>() }
-    var draggingId by remember { mutableStateOf<DockSectionId?>(null) }
-    var dragOffset by remember { mutableStateOf(Offset.Zero) }
-    var dropTargetId by remember { mutableStateOf<DockSectionId?>(null) }
-
-    val visibleSections = layout.visiblePortraitSections()
-    val canHide = visibleSections.size > 1
-    val currentLayout by rememberUpdatedState(layout)
-    val currentOnUpdate by rememberUpdatedState(onUpdateLayout)
-
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(if (editing) 4.dp else 8.dp)
-    ) {
-        DockTopBar(
-            state = state,
-            clockText = clockText,
-            activeTab = activeTab,
-            brightness = brightness,
-            sleepTimeout = sleepTimeout,
-            compact = true,
-            deckEditing = editing,
-            onEscape = { onAction(DockAction.KEY_ESCAPE) },
-            onSelectTab = onSelectTab,
-            onToggleDeckEdit = onToggleEditing,
-            onCycleBrightness = onCycleBrightness,
-            onCycleSleep = onCycleSleep,
-            onExit = onExit
-        )
-
-        if (editing) {
-            DeckLayoutEditBanner(
-                hiddenSections = layout.hiddenSections,
-                compact = true,
-                onRestoreSection = { id ->
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    onUpdateLayout(layout.toggleVisibility(id))
-                },
-                onReset = onResetLayout
-            )
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-        ) {
-            visibleSections.forEachIndexed { idx, sectionId ->
-                val isDragging = draggingId == sectionId
-                val isDropTarget = dropTargetId == sectionId && draggingId != null && draggingId != sectionId
-                val weight = layout.portraitWeight(sectionId)
-
-                MalleableSectionSlot(
-                    sectionId = sectionId,
-                    editing = editing,
-                    isDragging = isDragging,
-                    isDropTarget = isDropTarget,
-                    dragOffset = if (isDragging) Offset(0f, dragOffset.y) else Offset.Zero,
-                    canHide = canHide,
-                    onHide = {
-                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        onUpdateLayout(currentLayout.toggleVisibility(sectionId))
-                    },
-                    onBoundsChanged = { rect ->
-                        if (!isDragging) sectionRects[sectionId] = rect
-                    },
-                    onDragStart = {
-                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        draggingId = sectionId
-                        dragOffset = Offset.Zero
-                        dropTargetId = null
-                    },
-                    onDragDelta = { delta ->
-                        dragOffset += delta
-                        val origin = sectionRects[sectionId]
-                        if (origin != null) {
-                            val liveCenterY = origin.center.y + dragOffset.y
-                            val target = currentLayout.visiblePortraitSections()
-                                .firstOrNull { otherId ->
-                                    if (otherId == sectionId) return@firstOrNull false
-                                    val rect = sectionRects[otherId] ?: return@firstOrNull false
-                                    liveCenterY in rect.top..rect.bottom
-                                }
-                            if (target != dropTargetId) {
-                                dropTargetId = target
-                                if (target != null) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                }
-                            }
-                        }
-                    },
-                    onDragFinish = {
-                        val target = dropTargetId
-                        if (target != null && target != sectionId) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            currentOnUpdate(currentLayout.swapPortrait(sectionId, target))
-                        }
-                        draggingId = null
-                        dragOffset = Offset.Zero
-                        dropTargetId = null
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(weight)
-                ) {
-                    DockSectionContent(
-                        sectionId = sectionId,
-                        state = state,
-                        dock = dock,
-                        maskClipboard = maskClipboard,
-                        onToggleMaskClipboard = onToggleMaskClipboard,
-                        onAction = onAction,
-                        onMacroTap = onMacroTap,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                }
-
-                if (idx < visibleSections.lastIndex) {
-                    val lowerId = visibleSections[idx + 1]
-                    if (editing) {
-                        val pairTotal = layout.portraitWeight(sectionId) + layout.portraitWeight(lowerId)
-                        val upperFrac = layout.portraitWeight(sectionId) / pairTotal.coerceAtLeast(0.01f)
-                        ResizeSashHorizontal(
-                            splitFraction = upperFrac,
-                            onDragDeltaPx = { dy ->
-                                val upperH = sectionRects[sectionId]?.height ?: 160f
-                                val lowerH = sectionRects[lowerId]?.height ?: 160f
-                                val pairPx = (upperH + lowerH).coerceAtLeast(120f)
-                                currentOnUpdate(
-                                    currentLayout.resizePortraitPair(sectionId, lowerId, dy / pairPx)
-                                )
-                            }
-                        )
-                    } else {
-                        Spacer(modifier = Modifier.height(8.dp))
                     }
                 }
             }
@@ -1266,86 +936,120 @@ private fun DockSectionContent(
 }
 
 @Composable
+private fun DeckSectionHeader(
+    title: String,
+    accentColor: Color,
+    trailing: @Composable RowScope.() -> Unit = {}
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(DockDarkColors.CardHeader)
+                .padding(horizontal = 9.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(2.5.dp)
+                        .height(10.dp)
+                        .background(accentColor)
+                )
+                Text(
+                    text = title,
+                    color = DockDarkColors.InkStrong,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.ExtraBold,
+                    fontSize = 9.5.sp,
+                    letterSpacing = 1.1.sp,
+                    maxLines = 1
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = trailing
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(DockDarkColors.BorderSubtle)
+        )
+    }
+}
+
+@Composable
 private fun DockTogglesSection(
     dock: DockUiState,
     enabled: Boolean,
     onAction: (DockAction) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    BoxWithConstraints(modifier = modifier) {
-        val singleRow = maxWidth >= maxHeight * 1.45f
-        val gap = if (singleRow) 6.dp else 8.dp
-        if (singleRow) {
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.spacedBy(gap)
+    val anyActive = dock.micEnabled || dock.speakerEnabled || dock.cameraEnabled || dock.torchEnabled
+    val activeCount = listOf(
+        dock.micEnabled,
+        dock.speakerEnabled,
+        dock.cameraEnabled,
+        dock.torchEnabled
+    ).count { it }
+
+    OledDraftingFrame(
+        modifier = modifier,
+        backgroundColor = DockDarkColors.CardSurface,
+        borderColor = if (anyActive) DockDarkColors.LiveBorder else DockDarkColors.Border,
+        overflowColor = if (anyActive) DockDarkColors.LiveGreen.copy(alpha = 0.62f) else DockDarkColors.OverflowLine,
+        longOverflow = 6.dp,
+        shortOverflow = 3.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .bayerDither(
+                    dotColor = if (anyActive) DockDarkColors.LiveGreen else DockDarkColors.InkMuted,
+                    alpha = 0.08f,
+                    pixelSizeDp = 2.dp,
+                    fade = DitherFade.BOTTOM_RIGHT
+                )
+        ) {
+            DeckSectionHeader(
+                title = "I/O CONTROLS",
+                accentColor = if (anyActive) DockDarkColors.LiveGreen else DockDarkColors.OffDot
             ) {
-                DockToggleTile(
-                    label = "MIC",
-                    sublabel = if (dock.micEnabled) "LIVE" else "MUTE",
-                    active = dock.micEnabled,
-                    enabled = enabled,
-                    onClick = { onAction(DockAction.TOGGLE_MIC) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                )
-                DockToggleTile(
-                    label = "SPK",
-                    sublabel = if (dock.speakerEnabled) "LIVE" else "OFF",
-                    active = dock.speakerEnabled,
-                    enabled = enabled,
-                    onClick = { onAction(DockAction.TOGGLE_SPEAKER) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                )
-                DockToggleTile(
-                    label = "CAM",
-                    sublabel = if (dock.cameraEnabled) "1080P" else "OFF",
-                    active = dock.cameraEnabled,
-                    enabled = enabled,
-                    onClick = { onAction(DockAction.TOGGLE_CAMERA) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                )
-                DockToggleTile(
-                    label = "TORCH",
-                    sublabel = if (dock.torchEnabled) "ON" else "OFF",
-                    active = dock.torchEnabled,
-                    amberAccent = true,
-                    enabled = enabled,
-                    onClick = { onAction(DockAction.TOGGLE_TORCH) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                )
-                DockToggleTile(
-                    label = "LENS",
-                    sublabel = lensShortLabel(dock.lens),
-                    active = dock.cameraEnabled,
-                    enabled = enabled,
-                    onClick = { onAction(DockAction.CYCLE_LENS) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
+                Text(
+                    text = if (activeCount > 0) "$activeCount ACTIVE" else "AUDIO · CAM",
+                    color = if (activeCount > 0) DockDarkColors.LiveGreen else DockDarkColors.InkMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.sp,
+                    letterSpacing = 0.8.sp,
+                    maxLines = 1
                 )
             }
-        } else {
+
+            // Always 2 parallel horizontal rows: Row 1 (Audio), Row 2 (Camera)
             Column(
-                modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(gap)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(7.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(gap)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     DockToggleTile(
                         label = "MIC",
-                        sublabel = if (dock.micEnabled) "LIVE" else "MUTED",
+                        sublabel = if (dock.micEnabled) "LIVE" else "MUTE",
                         active = dock.micEnabled,
                         enabled = enabled,
                         onClick = { onAction(DockAction.TOGGLE_MIC) },
@@ -1354,21 +1058,11 @@ private fun DockTogglesSection(
                             .fillMaxHeight()
                     )
                     DockToggleTile(
-                        label = "SPEAKER",
+                        label = "SPK",
                         sublabel = if (dock.speakerEnabled) "LIVE" else "OFF",
                         active = dock.speakerEnabled,
                         enabled = enabled,
                         onClick = { onAction(DockAction.TOGGLE_SPEAKER) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                    )
-                    DockToggleTile(
-                        label = "CAMERA",
-                        sublabel = if (dock.cameraEnabled) "1080P" else "OFF",
-                        active = dock.cameraEnabled,
-                        enabled = enabled,
-                        onClick = { onAction(DockAction.TOGGLE_CAMERA) },
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -1378,13 +1072,23 @@ private fun DockTogglesSection(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(gap)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
+                    DockToggleTile(
+                        label = "CAM",
+                        sublabel = if (dock.cameraEnabled) "1080P" else "OFF",
+                        active = dock.cameraEnabled,
+                        enabled = enabled,
+                        onClick = { onAction(DockAction.TOGGLE_CAMERA) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
                     DockToggleTile(
                         label = "TORCH",
                         sublabel = if (dock.torchEnabled) "ON" else "OFF",
                         active = dock.torchEnabled,
-                        amberAccent = true,
+                        yellowAccent = true,
                         enabled = enabled,
                         onClick = { onAction(DockAction.TOGGLE_TORCH) },
                         modifier = Modifier
@@ -1410,15 +1114,14 @@ private fun DockTogglesSection(
 @Composable
 private fun DeckLayoutEditBanner(
     hiddenSections: Set<DockSectionId>,
-    compact: Boolean,
     onRestoreSection: (DockSectionId) -> Unit,
     onReset: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, DockOledColors.GoldBorder)
-            .background(DockOledColors.GoldSurface)
+            .border(1.dp, DockDarkColors.GoldBorder)
+            .background(DockDarkColors.GoldSurface)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -1430,11 +1133,11 @@ private fun DeckLayoutEditBanner(
         ) {
             Text(
                 text = if (hiddenSections.isEmpty()) {
-                    if (compact) "DRAG CARDS · DRAG DIVIDERS" else "DRAG CARDS TO SWAP · DRAG DIVIDERS TO RESIZE"
+                    "DRAG CARDS TO SWAP · DRAG DIVIDERS TO RESIZE · TAP DONE TO SAVE"
                 } else {
                     "RESTORE:"
                 },
-                color = DockOledColors.Gold,
+                color = DockDarkColors.Gold,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 9.sp,
@@ -1445,14 +1148,14 @@ private fun DeckLayoutEditBanner(
             hiddenSections.forEach { hidden ->
                 Box(
                     modifier = Modifier
-                        .border(1.dp, DockOledColors.GoldBorder)
-                        .background(DockOledColors.Canvas)
+                        .border(1.dp, DockDarkColors.GoldBorder)
+                        .background(DockDarkColors.CardSurface)
                         .clickable { onRestoreSection(hidden) }
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
                         text = "+ ${hidden.label}",
-                        color = DockOledColors.InkStrong,
+                        color = DockDarkColors.InkStrong,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 8.sp,
@@ -1464,14 +1167,14 @@ private fun DeckLayoutEditBanner(
         }
         Box(
             modifier = Modifier
-                .border(1.dp, DockOledColors.BorderPressed)
-                .background(DockOledColors.Canvas)
+                .border(1.dp, DockDarkColors.OverflowLine)
+                .background(DockDarkColors.CardSurface)
                 .clickable(onClick = onReset)
                 .padding(horizontal = 8.dp, vertical = 3.dp)
         ) {
             Text(
                 text = "RESET",
-                color = DockOledColors.InkPrimary,
+                color = DockDarkColors.InkPrimary,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 9.sp,
@@ -1489,6 +1192,7 @@ private fun MalleableSectionSlot(
     isDropTarget: Boolean,
     dragOffset: Offset,
     canHide: Boolean,
+    onEnterEditing: () -> Unit,
     onHide: () -> Unit,
     onBoundsChanged: (Rect) -> Unit,
     onDragStart: () -> Unit,
@@ -1497,6 +1201,8 @@ private fun MalleableSectionSlot(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
+    val curEditing by rememberUpdatedState(editing)
+    val curOnEnterEditing by rememberUpdatedState(onEnterEditing)
     val curOnDragStart by rememberUpdatedState(onDragStart)
     val curOnDragDelta by rememberUpdatedState(onDragDelta)
     val curOnDragFinish by rememberUpdatedState(onDragFinish)
@@ -1512,19 +1218,65 @@ private fun MalleableSectionSlot(
                 scaleY = if (isDragging) 1.02f else 1f
                 alpha = if (isDragging) 0.92f else 1f
             }
+            // Non-blocking long-press watcher: never consumes normal taps, but triggers edit mode
+            // after ~580 ms stationary hold and consumes the subsequent lift so inner buttons do not fire.
+            .pointerInput(sectionId) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitPointerEventScope {
+                    while (true) {
+                        val downEvent = awaitPointerEvent(PointerEventPass.Initial)
+                        if (curEditing) continue
+                        val down = downEvent.changes.firstOrNull { it.pressed && !it.previousPressed }
+                            ?: continue
+                        val pointerId = down.id
+                        val startPos = down.position
+                        var aborted = false
+
+                        val finishedBeforeTimeout = withTimeoutOrNull(SECTION_EDIT_LONG_PRESS_MS) {
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = ev.changes.firstOrNull { it.id == pointerId }
+                                if (change == null || !change.pressed || curEditing) {
+                                    aborted = true
+                                    break
+                                }
+                                if (ev.changes.count { it.pressed } > 1) {
+                                    aborted = true
+                                    break
+                                }
+                                if ((change.position - startPos).getDistance() > touchSlop) {
+                                    aborted = true
+                                    break
+                                }
+                            }
+                        }
+
+                        if (finishedBeforeTimeout == null && !aborted && !curEditing) {
+                            curOnEnterEditing()
+                            while (true) {
+                                val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                ev.changes.forEach { it.consume() }
+                                if (ev.changes.none { it.pressed }) {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
     ) {
         content()
 
         if (editing) {
             val frameColor = when {
-                isDragging -> DockOledColors.Gold
-                isDropTarget -> DockOledColors.LiveGreen
-                else -> DockOledColors.Amber
+                isDragging -> DockDarkColors.Gold
+                isDropTarget -> DockDarkColors.LiveGreen
+                else -> DockDarkColors.Yellow
             }
             val overlayTint = when {
-                isDragging -> Color(0x55141106)
-                isDropTarget -> Color(0x5507140A)
-                else -> Color(0x44000000)
+                isDragging -> DockDarkColors.GoldSurface.copy(alpha = 0.56f)
+                isDropTarget -> DockDarkColors.LiveSurface.copy(alpha = 0.62f)
+                else -> DockDarkColors.Canvas.copy(alpha = 0.44f)
             }
             // Intercepts inner taps & turns the entire card into a smooth drag handle while editing.
             Box(
@@ -1548,7 +1300,7 @@ private fun MalleableSectionSlot(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
-                        .background(Color(0xD9000000))
+                        .background(DockDarkColors.Canvas.copy(alpha = 0.88f))
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
@@ -1565,14 +1317,14 @@ private fun MalleableSectionSlot(
                     if (canHide && !isDragging) {
                         Box(
                             modifier = Modifier
-                                .border(1.dp, DockOledColors.BorderPressed)
-                                .background(DockOledColors.Canvas)
+                                .border(1.dp, DockDarkColors.OverflowLine)
+                                .background(DockDarkColors.CardSurface)
                                 .clickable(onClick = onHide)
                                 .padding(horizontal = 6.dp, vertical = 1.dp)
                         ) {
                             Text(
                                 text = "HIDE",
-                                color = DockOledColors.InkPrimary,
+                                color = DockDarkColors.InkPrimary,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 8.sp,
@@ -1616,17 +1368,17 @@ private fun ResizeSashHorizontal(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(1.dp)
-                .background(if (active) DockOledColors.Gold else DockOledColors.Border)
+                .background(if (active) DockDarkColors.Gold else DockDarkColors.Border)
         )
         Box(
             modifier = Modifier
-                .background(DockOledColors.Canvas)
-                .border(1.dp, if (active) DockOledColors.Gold else DockOledColors.Amber)
+                .background(DockDarkColors.Canvas)
+                .border(1.dp, if (active) DockDarkColors.Gold else DockDarkColors.YellowBorder)
                 .padding(horizontal = 10.dp, vertical = 1.dp)
         ) {
             Text(
                 text = if (active) "${pct}% / ${100 - pct}%" else "━━━",
-                color = if (active) DockOledColors.Gold else DockOledColors.Amber,
+                color = if (active) DockDarkColors.Gold else DockDarkColors.Yellow,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 8.sp,
@@ -1666,17 +1418,17 @@ private fun ResizeSashVertical(
             modifier = Modifier
                 .width(1.dp)
                 .fillMaxHeight()
-                .background(if (active) DockOledColors.Gold else DockOledColors.Border)
+                .background(if (active) DockDarkColors.Gold else DockDarkColors.Border)
         )
         Box(
             modifier = Modifier
-                .background(DockOledColors.Canvas)
-                .border(1.dp, if (active) DockOledColors.Gold else DockOledColors.Amber)
+                .background(DockDarkColors.Canvas)
+                .border(1.dp, if (active) DockDarkColors.Gold else DockDarkColors.YellowBorder)
                 .padding(horizontal = 2.dp, vertical = 8.dp)
         ) {
             Text(
                 text = if (active) "$pct" else "┃",
-                color = if (active) DockOledColors.Gold else DockOledColors.Amber,
+                color = if (active) DockDarkColors.Gold else DockDarkColors.Yellow,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 8.sp
@@ -1692,64 +1444,104 @@ private fun DockCustomMacroGrid(
     onMacroTap: (DockMacroButton) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (macros.isEmpty()) {
-        Box(
-            modifier = modifier
-                .border(1.dp, DockOledColors.Border)
-                .background(DockOledColors.Canvas)
-                .padding(8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                text = "NO MACROS CONFIGURED",
-                color = DockOledColors.InkMuted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
-                letterSpacing = 1.0.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        return
-    }
+    val clamped = macros.take(8)
 
-    BoxWithConstraints(modifier = modifier) {
-        val isWide = maxWidth >= maxHeight * 1.25f
-        val spacing = if (isWide) 6.dp else 8.dp
-        val clamped = macros.take(8)
-        val columnsPerRow = when {
-            clamped.size <= 2 -> clamped.size
-            clamped.size <= 4 -> if (isWide && maxWidth >= maxHeight * 2.2f) clamped.size else 2
-            clamped.size <= 6 -> 3
-            isWide -> 4
-            else -> 2
-        }
-        val rows = clamped.chunked(columnsPerRow)
-        val compactText = isWide && columnsPerRow >= 4
-
+    OledDraftingFrame(
+        modifier = modifier,
+        backgroundColor = DockDarkColors.CardSurface,
+        borderColor = DockDarkColors.Border,
+        overflowColor = DockDarkColors.Gold.copy(alpha = 0.52f),
+        longOverflow = 6.dp,
+        shortOverflow = 3.dp
+    ) {
         Column(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(spacing)
+            modifier = Modifier
+                .fillMaxSize()
+                .bayerDither(
+                    dotColor = DockDarkColors.Gold,
+                    alpha = 0.08f,
+                    pixelSizeDp = 2.dp,
+                    fade = DitherFade.BOTTOM_RIGHT
+                )
         ) {
-            rows.forEach { rowItems ->
-                Row(
+            DeckSectionHeader(
+                title = "QUICK MACROS",
+                accentColor = DockDarkColors.Gold
+            ) {
+                Text(
+                    text = "${clamped.size} KEYS",
+                    color = DockDarkColors.InkMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.sp,
+                    letterSpacing = 0.8.sp,
+                    maxLines = 1
+                )
+            }
+
+            if (clamped.isEmpty()) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f),
-                    horizontalArrangement = Arrangement.spacedBy(spacing)
+                        .weight(1f)
+                        .padding(10.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    rowItems.forEach { macro ->
-                        DockKeyTile(
-                            label = macro.label,
-                            hint = macro.sublabel,
-                            enabled = enabled,
-                            accent = macro.accent,
-                            compactText = compactText,
-                            onClick = { onMacroTap(macro) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                        )
+                    Text(
+                        text = "NO MACROS CONFIGURED",
+                        color = DockDarkColors.InkMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp,
+                        letterSpacing = 1.0.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            } else {
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(7.dp)
+                ) {
+                    val isWide = maxWidth >= maxHeight * 1.25f
+                    val spacing = if (isWide) 6.dp else 7.dp
+                    val columnsPerRow = when {
+                        clamped.size <= 2 -> clamped.size
+                        clamped.size <= 4 -> if (isWide && maxWidth >= maxHeight * 2.2f) clamped.size else 2
+                        clamped.size <= 6 -> 3
+                        isWide -> 4
+                        else -> 2
+                    }
+                    val rows = clamped.chunked(columnsPerRow)
+                    val compactText = isWide && columnsPerRow >= 4
+
+                    Column(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(spacing)
+                    ) {
+                        rows.forEach { rowItems ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(spacing)
+                            ) {
+                                rowItems.forEach { macro ->
+                                    DockKeyTile(
+                                        label = macro.label,
+                                        hint = macro.sublabel,
+                                        enabled = enabled,
+                                        accent = macro.accent,
+                                        compactText = compactText,
+                                        onClick = { onMacroTap(macro) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1762,110 +1554,68 @@ private fun DockTopBar(
     state: LinkUiState,
     clockText: String,
     activeTab: DockTab,
-    brightness: DockBrightness,
-    sleepTimeout: BurnInSleepTimeout,
-    compact: Boolean,
-    deckEditing: Boolean,
-    onEscape: () -> Unit,
+    editing: Boolean,
     onSelectTab: (DockTab) -> Unit,
-    onToggleDeckEdit: (() -> Unit)?,
-    onCycleBrightness: () -> Unit,
-    onCycleSleep: () -> Unit,
-    onExit: () -> Unit
+    onDoneEditing: (() -> Unit)? = null,
+    onExit: () -> Unit,
+    extraControls: @Composable RowScope.() -> Unit = {}
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(38.dp),
+            .height(36.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Left: ESC anchor + DECK/HD2 tab switcher + live status
+        // Left: Mode dropdown + mode-specific controls
         Row(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (!compact) {
-                MiniDockButton(
-                    label = "ESC",
-                    enabled = state.isLinked,
-                    onClick = onEscape
-                )
-            }
-
             DockModeDropdown(
                 activeTab = activeTab,
-                compactHeight = compact,
+                compactHeight = false,
                 onSelectTab = onSelectTab
             )
-
-            if (!compact || !deckEditing) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Canvas(modifier = Modifier.size(6.dp)) {
-                        val side = size.minDimension * 0.72f
-                        val topLeft = Offset((size.width - side) / 2f, (size.height - side) / 2f)
-                        rotate(45f) {
-                            drawRect(
-                                color = if (state.isLinked) DockOledColors.LiveGreen else DockOledColors.OffDot,
-                                topLeft = topLeft,
-                                size = Size(side, side)
-                            )
-                        }
-                    }
-                    Text(
-                        text = if (compact) {
-                            clockText
-                        } else {
-                            "$clockText · ${state.batteryPct}%"
-                        },
-                        color = DockOledColors.InkPrimary,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                        letterSpacing = 0.9.sp,
-                        maxLines = 1
-                    )
-                }
-            }
+            extraControls()
         }
 
-        // Right: Layout edit toggle (on DECK tab), OLED burn-in sleep timer, brightness, and Exit
+        // Right: NectAda link icon + clock/battery + DONE (when editing) or EXIT
         Row(
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if ((activeTab == DockTab.DECK || activeTab == DockTab.INPUT) && onToggleDeckEdit != null) {
-                MiniDockButton(
-                    label = if (deckEditing) "DONE" else "EDIT",
-                    enabled = true,
-                    compactHeight = compact,
-                    selected = deckEditing,
-                    accentGold = deckEditing,
-                    onClick = onToggleDeckEdit
-                )
-            }
-            if (!compact || !deckEditing) {
-                MiniDockButton(
-                    label = if (compact) sleepTimeout.label else "OLED:${sleepTimeout.label}",
-                    enabled = true,
-                    compactHeight = compact,
-                    onClick = onCycleSleep
-                )
-                MiniDockButton(
-                    label = brightness.label,
-                    enabled = true,
-                    compactHeight = compact,
-                    onClick = onCycleBrightness
-                )
-            }
-            MiniDockButton(
-                label = "EXIT",
-                enabled = true,
-                compactHeight = compact,
-                onClick = onExit
+            NectAdaLinkIcon(
+                pcActive = state.isLinked,
+                phoneActive = true,
+                linked = state.isLinked,
+                width = 28.dp,
+                height = 18.dp,
+                darkBackground = true
             )
+            Text(
+                text = "$clockText · ${state.batteryPct}%",
+                color = DockDarkColors.InkPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                letterSpacing = 0.8.sp,
+                maxLines = 1
+            )
+            if (editing && onDoneEditing != null) {
+                MiniDockButton(
+                    label = "DONE",
+                    enabled = true,
+                    selected = true,
+                    accentGold = true,
+                    onClick = onDoneEditing
+                )
+            } else {
+                MiniDockButton(
+                    label = "EXIT",
+                    enabled = true,
+                    onClick = onExit
+                )
+            }
         }
     }
 }
@@ -1879,109 +1629,186 @@ private fun MediaControlCard(
     onNext: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = modifier
-            .border(1.dp, DockOledColors.Border)
-            .background(DockOledColors.Canvas)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.SpaceBetween
+    val thumbnailBitmap = remember(dock.mediaThumbnailB64) {
+        decodeBase64ImageBitmap(dock.mediaThumbnailB64)
+    }
+    val title = dock.mediaTitle?.takeIf { it.isNotBlank() }
+    val artist = dock.mediaArtist?.takeIf { it.isNotBlank() }
+
+    OledDraftingFrame(
+        modifier = modifier,
+        backgroundColor = DockDarkColors.CardSurface,
+        borderColor = if (dock.mediaPlaying) DockDarkColors.LiveBorder else DockDarkColors.Border,
+        overflowColor = if (dock.mediaPlaying) DockDarkColors.LiveGreen.copy(alpha = 0.65f) else DockDarkColors.OverflowLine,
+        longOverflow = 6.dp,
+        shortOverflow = 3.dp
     ) {
-        // Now Playing header (Spotify / YouTube / YouTube Music)
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .bayerDither(
+                    dotColor = if (dock.mediaPlaying) DockDarkColors.LiveGreen else DockDarkColors.InkMuted,
+                    alpha = if (dock.mediaPlaying) 0.10f else 0.07f,
+                    pixelSizeDp = 2.dp,
+                    fade = DitherFade.BOTTOM_RIGHT
+                )
+                .padding(horizontal = 10.dp, vertical = 9.dp)
+        ) {
+            val compactCard = maxHeight < 104.dp
+            val artSize = if (compactCard) 38.dp else 48.dp
+
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.SpaceBetween
             ) {
+                // Top Row: Framed Album/Video Artwork Thumbnail + Track Title & Artist
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(6.dp)
-                            .background(
-                                if (dock.mediaPlaying) DockOledColors.LiveGreen else DockOledColors.OffDot
+                            .size(artSize)
+                            .border(
+                                1.dp,
+                                if (dock.mediaPlaying) DockDarkColors.LiveBorder else DockDarkColors.Border
                             )
-                    )
-                    Text(
-                        text = dock.mediaSource ?: "MEDIA",
-                        color = if (dock.mediaPlaying) DockOledColors.LiveGreen else DockOledColors.InkMuted,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 9.sp,
-                        letterSpacing = 1.2.sp
-                    )
-                }
-                Text(
-                    text = if (dock.mediaPlaying) "PLAYING" else "STANDBY",
-                    color = DockOledColors.InkMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
-                    letterSpacing = 1.0.sp
-                )
-            }
-
-            val trackLine = buildString {
-                val title = dock.mediaTitle?.takeIf { it.isNotBlank() }
-                val artist = dock.mediaArtist?.takeIf { it.isNotBlank() }
-                when {
-                    title != null && artist != null -> {
-                        append(title)
-                        append(" — ")
-                        append(artist)
+                            .background(DockDarkColors.Canvas),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (thumbnailBitmap != null) {
+                            Image(
+                                bitmap = thumbnailBitmap,
+                                contentDescription = "Now playing artwork",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .bayerDither(
+                                        dotColor = if (dock.mediaPlaying) DockDarkColors.LiveGreen else DockDarkColors.InkMuted,
+                                        alpha = 0.16f,
+                                        pixelSizeDp = 2.dp,
+                                        fade = DitherFade.NONE
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                MediaWaveformGlyph(
+                                    active = dock.mediaPlaying,
+                                    modifier = Modifier.size(width = 20.dp, height = 16.dp)
+                                )
+                            }
+                        }
                     }
-                    title != null -> append(title)
-                    artist != null -> append(artist)
-                    else -> append("YOUTUBE · YT MUSIC · SPOTIFY")
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        if (title != null || artist != null) {
+                            Text(
+                                text = title ?: artist.orEmpty(),
+                                color = DockDarkColors.InkStrong,
+                                fontFamily = FontFamily.SansSerif,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (compactCard) 11.5.sp else 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (title != null && artist != null) {
+                                Text(
+                                    text = artist,
+                                    color = DockDarkColors.InkPrimary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    letterSpacing = 0.3.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "NOTHING PLAYING",
+                                color = DockDarkColors.InkMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 10.sp,
+                                letterSpacing = 0.9.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .width(24.dp)
+                                    .height(1.dp)
+                                    .background(DockDarkColors.InkDim)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(if (compactCard) 6.dp else 8.dp))
+
+                // Bottom Row: Tactile Transport Controls
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    DockKeyTile(
+                        label = "⏮",
+                        hint = "PREV",
+                        enabled = enabled,
+                        onClick = onPrev,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    DockKeyTile(
+                        label = if (dock.mediaPlaying) "⏸" else "▶",
+                        hint = if (dock.mediaPlaying) "PAUSE" else "PLAY",
+                        highlight = dock.mediaPlaying,
+                        enabled = enabled,
+                        onClick = onPlayPause,
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .fillMaxHeight()
+                    )
+                    DockKeyTile(
+                        label = "⏭",
+                        hint = "NEXT",
+                        enabled = enabled,
+                        onClick = onNext,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
                 }
             }
-            Text(
-                text = trackLine,
-                color = if (dock.mediaTitle != null) DockOledColors.InkStrong else DockOledColors.InkMuted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
         }
+    }
+}
 
-        Spacer(modifier = Modifier.height(6.dp))
-
-        // Transport Buttons
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            DockKeyTile(
-                label = "⏮",
-                hint = "PREV",
-                enabled = enabled,
-                onClick = onPrev,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-            )
-            DockKeyTile(
-                label = if (dock.mediaPlaying) "⏸" else "▶",
-                hint = if (dock.mediaPlaying) "PAUSE" else "PLAY",
-                highlight = dock.mediaPlaying,
-                enabled = enabled,
-                onClick = onPlayPause,
-                modifier = Modifier
-                    .weight(1.35f)
-                    .fillMaxHeight()
-            )
-            DockKeyTile(
-                label = "⏭",
-                hint = "NEXT",
-                enabled = enabled,
-                onClick = onNext,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
+@Composable
+private fun MediaWaveformGlyph(
+    active: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val barColor = if (active) DockDarkColors.LiveGreen else DockDarkColors.InkMuted
+    Canvas(modifier = modifier) {
+        val count = MEDIA_WAVEFORM_BARS.size
+        val barWidth = size.width / (count * 2f - 1f)
+        for (i in 0 until count) {
+            val h = size.height * MEDIA_WAVEFORM_BARS[i]
+            val x = i * barWidth * 2f
+            drawRect(
+                color = barColor,
+                topLeft = Offset(x, size.height - h),
+                size = Size(barWidth, h)
             )
         }
     }
@@ -1996,6 +1823,10 @@ private fun ClipboardPreviewCard(
     onOpenHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val clipboardBitmap = remember(dock.clipboardImageB64) {
+        decodeBase64ImageBitmap(dock.clipboardImageB64)
+    }
+
     val kindLabel = when (dock.clipboardKind) {
         ClipboardKind.TEXT -> "TEXT"
         ClipboardKind.IMAGE -> "IMAGE"
@@ -2004,87 +1835,180 @@ private fun ClipboardPreviewCard(
         ClipboardKind.EMPTY -> "EMPTY"
     }
     val isProtected = dock.clipboardKind == ClipboardKind.PROTECTED
+    val hasContent = dock.clipboardKind != ClipboardKind.EMPTY
+    val showImage = enabled &&
+        !masked &&
+        !isProtected &&
+        dock.clipboardKind == ClipboardKind.IMAGE &&
+        clipboardBitmap != null
+
+    val accentColor = when {
+        isProtected -> DockDarkColors.Yellow
+        hasContent -> DockDarkColors.Cyan
+        else -> DockDarkColors.OffDot
+    }
+
     val displayText = when {
         !enabled -> "CONNECT PC TO VIEW CLIPBOARD"
         isProtected -> "•••••••• [PROTECTED SECRET]"
         masked -> "•••••••• [MASKED]"
         !dock.clipboardPreview.isNullOrBlank() -> dock.clipboardPreview
+        dock.clipboardKind == ClipboardKind.IMAGE -> "[IMAGE IN CLIPBOARD]"
         else -> "NOTHING COPIED YET"
     }
 
-    Column(
-        modifier = modifier
-            .border(1.dp, if (isProtected) DockOledColors.BorderAmber else DockOledColors.Border)
-            .background(DockOledColors.Canvas)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.SpaceBetween
+    OledDraftingFrame(
+        modifier = modifier,
+        backgroundColor = DockDarkColors.CardSurface,
+        borderColor = when {
+            isProtected -> DockDarkColors.YellowBorder
+            hasContent -> DockDarkColors.CyanBorder
+            else -> DockDarkColors.Border
+        },
+        overflowColor = when {
+            isProtected -> DockDarkColors.Yellow.copy(alpha = 0.65f)
+            hasContent -> DockDarkColors.Cyan.copy(alpha = 0.55f)
+            else -> DockDarkColors.OverflowLine
+        },
+        longOverflow = 6.dp,
+        shortOverflow = 3.dp
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .bayerDither(
+                    dotColor = if (isProtected) DockDarkColors.Yellow else DockDarkColors.Cyan,
+                    alpha = 0.08f,
+                    pixelSizeDp = 2.dp,
+                    fade = DitherFade.BOTTOM_RIGHT
+                )
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            // Architectural Header Bar with Kind Chip + Mask / Win+V Controls
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(DockDarkColors.CardHeader)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .width(2.5.dp)
+                                .height(10.dp)
+                                .background(accentColor)
+                        )
+                        Text(
+                            text = "CLIPBOARD",
+                            color = DockDarkColors.InkStrong,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 9.5.sp,
+                            letterSpacing = 1.1.sp,
+                            maxLines = 1
+                        )
+                        Box(
+                            modifier = Modifier
+                                .border(
+                                    1.dp,
+                                    when {
+                                        isProtected -> DockDarkColors.YellowBorder
+                                        hasContent -> DockDarkColors.CyanBorder
+                                        else -> DockDarkColors.Border
+                                    }
+                                )
+                                .background(
+                                    when {
+                                        isProtected -> DockDarkColors.YellowSurface
+                                        hasContent -> DockDarkColors.CyanSurface
+                                        else -> DockDarkColors.Canvas
+                                    }
+                                )
+                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = kindLabel,
+                                color = when {
+                                    isProtected -> DockDarkColors.Yellow
+                                    hasContent -> DockDarkColors.Cyan
+                                    else -> DockDarkColors.InkMuted
+                                },
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 7.5.sp,
+                                letterSpacing = 0.7.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MiniDockButton(
+                            label = if (masked) "SHOW" else "MASK",
+                            enabled = true,
+                            compactHeight = true,
+                            selected = masked,
+                            accentGold = masked,
+                            onClick = onToggleMask
+                        )
+                        MiniDockButton(
+                            label = "WIN+V",
+                            enabled = enabled,
+                            compactHeight = true,
+                            onClick = onOpenHistory
+                        )
+                    }
+                }
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
-                        .background(
-                            when {
-                                isProtected -> DockOledColors.Amber
-                                dock.clipboardKind != ClipboardKind.EMPTY -> DockOledColors.LiveGreen
-                                else -> DockOledColors.OffDot
-                            }
-                        )
-                )
-                Text(
-                    text = "CLIPBOARD · $kindLabel",
-                    color = DockOledColors.InkMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.sp,
-                    letterSpacing = 1.1.sp
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(DockDarkColors.BorderSubtle)
                 )
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                MiniDockButton(
-                    label = if (masked) "SHOW" else "MASK",
-                    enabled = true,
-                    compactHeight = true,
-                    onClick = onToggleMask
-                )
-                MiniDockButton(
-                    label = "WIN+V",
-                    enabled = enabled,
-                    compactHeight = true,
-                    onClick = onOpenHistory
-                )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                contentAlignment = if (showImage) Alignment.Center else Alignment.CenterStart
+            ) {
+                if (showImage) {
+                    Image(
+                        bitmap = clipboardBitmap!!,
+                        contentDescription = "Copied image",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .border(1.dp, DockDarkColors.Border)
+                            .background(DockDarkColors.Canvas)
+                    )
+                } else {
+                    Text(
+                        text = displayText,
+                        color = when {
+                            isProtected -> DockDarkColors.Yellow
+                            masked || !enabled || !hasContent -> DockDarkColors.InkMuted
+                            dock.clipboardKind == ClipboardKind.IMAGE -> DockDarkColors.Cyan
+                            else -> DockDarkColors.InkStrong
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .padding(top = 6.dp),
-            contentAlignment = Alignment.CenterStart
-        ) {
-            Text(
-                text = displayText,
-                color = when {
-                    isProtected -> DockOledColors.Amber
-                    masked || dock.clipboardKind == ClipboardKind.EMPTY -> DockOledColors.InkMuted
-                    else -> DockOledColors.InkStrong
-                },
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
-                lineHeight = 16.sp,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis
-            )
         }
     }
 }
@@ -2095,7 +2019,7 @@ private fun DockToggleTile(
     sublabel: String,
     active: Boolean,
     enabled: Boolean,
-    amberAccent: Boolean = false,
+    yellowAccent: Boolean = false,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2103,37 +2027,37 @@ private fun DockToggleTile(
     val pressed by interactionSource.collectIsPressedAsState()
     val (pulsing, triggerPulse) = rememberTapPulse()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.94f else 1f,
+        targetValue = if (pressed) 0.95f else 1f,
         animationSpec = tween(durationMillis = 60),
         label = "dockToggleScale"
     )
     val lit = pressed || pulsing
 
     val borderColor = when {
-        lit && !enabled -> DockOledColors.Amber
-        lit && amberAccent -> DockOledColors.Amber
-        lit && active -> DockOledColors.LiveGreen
-        lit -> DockOledColors.InkStrong
-        active && amberAccent -> DockOledColors.BorderAmber
-        active -> DockOledColors.BorderLive
-        else -> DockOledColors.Border
+        lit && !enabled -> DockDarkColors.Yellow
+        lit && yellowAccent -> DockDarkColors.Yellow
+        lit && active -> DockDarkColors.LiveGreen
+        lit -> DockDarkColors.InkStrong
+        active && yellowAccent -> DockDarkColors.YellowBorder
+        active -> DockDarkColors.LiveBorder
+        else -> DockDarkColors.Border
     }
     val bgColor = when {
-        lit && !enabled -> DockOledColors.SurfaceAmber
-        lit && amberAccent -> Color(0xFF281906)
-        lit && active -> Color(0xFF0E2B14)
-        lit -> Color(0xFF1D1D24)
-        active && amberAccent -> DockOledColors.SurfaceAmber
-        active -> DockOledColors.SurfaceLive
-        else -> DockOledColors.Canvas
+        lit && !enabled -> PressedYellowSurface
+        lit && yellowAccent -> PressedYellowSurface
+        lit && active -> PressedGreenSurface
+        lit -> DockDarkColors.SurfacePressed
+        active && yellowAccent -> DockDarkColors.YellowSurface
+        active -> DockDarkColors.LiveSurface
+        else -> DockDarkColors.Canvas
     }
     val dotColor = when {
-        active && amberAccent -> DockOledColors.Amber
-        active -> DockOledColors.LiveGreen
-        else -> DockOledColors.OffDot
+        active && yellowAccent -> DockDarkColors.Yellow
+        active -> DockDarkColors.LiveGreen
+        else -> DockDarkColors.OffDot
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .graphicsLayer {
                 scaleX = scale
@@ -2149,35 +2073,80 @@ private fun DockToggleTile(
                     onClick()
                 }
             )
-            .padding(horizontal = 8.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .background(dotColor)
-            )
-            Text(
-                text = label,
-                color = if (active || lit) DockOledColors.InkStrong else DockOledColors.InkPrimary,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                fontSize = 11.sp,
-                letterSpacing = 1.0.sp,
-                maxLines = 1
-            )
-            Text(
-                text = sublabel,
-                color = if (active) dotColor else DockOledColors.InkMuted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
-                letterSpacing = 0.8.sp,
-                maxLines = 1
-            )
+        if (maxWidth >= 96.dp) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(dotColor)
+                    )
+                    Text(
+                        text = label,
+                        color = if (active || lit) DockDarkColors.InkStrong else DockDarkColors.InkPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 10.5.sp,
+                        letterSpacing = 0.8.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = sublabel,
+                    color = if (active) dotColor else DockDarkColors.InkMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.5.sp,
+                    letterSpacing = 0.6.sp,
+                    maxLines = 1
+                )
+            }
+        } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .background(dotColor)
+                    )
+                    Text(
+                        text = label,
+                        color = if (active || lit) DockDarkColors.InkStrong else DockDarkColors.InkPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 9.5.sp,
+                        letterSpacing = 0.6.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = sublabel,
+                    color = if (active) dotColor else DockDarkColors.InkMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.sp,
+                    letterSpacing = 0.5.sp,
+                    maxLines = 1
+                )
+            }
         }
     }
 }
@@ -2210,38 +2179,39 @@ private fun DockKeyTile(
     }
 
     val borderColor = when {
-        lit && !enabled -> DockOledColors.Amber
-        lit && effectiveAccent == DockMacroAccent.LIVE -> DockOledColors.LiveGreen
-        lit && effectiveAccent == DockMacroAccent.AMBER -> DockOledColors.Amber
-        lit && effectiveAccent == DockMacroAccent.GOLD -> DockOledColors.Gold
-        lit -> DockOledColors.InkStrong
-        effectiveAccent == DockMacroAccent.LIVE -> DockOledColors.BorderLive
-        effectiveAccent == DockMacroAccent.AMBER -> DockOledColors.BorderAmber
-        effectiveAccent == DockMacroAccent.GOLD -> DockOledColors.GoldBorder
-        else -> DockOledColors.Border
+        lit && !enabled -> DockDarkColors.Yellow
+        lit && effectiveAccent == DockMacroAccent.LIVE -> DockDarkColors.LiveGreen
+        lit && effectiveAccent == DockMacroAccent.AMBER -> DockDarkColors.Yellow
+        lit && effectiveAccent == DockMacroAccent.GOLD -> DockDarkColors.Gold
+        lit -> DockDarkColors.InkStrong
+        effectiveAccent == DockMacroAccent.LIVE -> DockDarkColors.LiveBorder
+        effectiveAccent == DockMacroAccent.AMBER -> DockDarkColors.YellowBorder
+        effectiveAccent == DockMacroAccent.GOLD -> DockDarkColors.GoldBorder
+        else -> DockDarkColors.Border
     }
     val bgColor = when {
-        lit && !enabled -> DockOledColors.SurfaceAmber
-        lit && effectiveAccent == DockMacroAccent.LIVE -> Color(0xFF0E2B14)
-        lit && effectiveAccent == DockMacroAccent.AMBER -> Color(0xFF281906)
-        lit && effectiveAccent == DockMacroAccent.GOLD -> Color(0xFF26200B)
-        lit -> Color(0xFF1D1D24)
-        effectiveAccent == DockMacroAccent.LIVE -> DockOledColors.SurfaceLive
-        effectiveAccent == DockMacroAccent.AMBER -> DockOledColors.SurfaceAmber
-        effectiveAccent == DockMacroAccent.GOLD -> DockOledColors.GoldSurface
-        else -> DockOledColors.Canvas
+        lit && !enabled -> PressedYellowSurface
+        lit && effectiveAccent == DockMacroAccent.LIVE -> PressedGreenSurface
+        lit && effectiveAccent == DockMacroAccent.AMBER -> PressedYellowSurface
+        lit && effectiveAccent == DockMacroAccent.GOLD -> PressedGoldSurface
+        lit -> DockDarkColors.SurfacePressed
+        effectiveAccent == DockMacroAccent.LIVE -> DockDarkColors.LiveSurface
+        effectiveAccent == DockMacroAccent.AMBER -> DockDarkColors.YellowSurface
+        effectiveAccent == DockMacroAccent.GOLD -> DockDarkColors.GoldSurface
+        else -> DockDarkColors.Canvas
     }
     val labelColor = when {
-        !enabled && !lit -> DockOledColors.InkMuted
-        effectiveAccent == DockMacroAccent.GOLD -> DockOledColors.Gold
-        else -> DockOledColors.InkStrong
+        !enabled && !lit -> DockDarkColors.InkMuted
+        effectiveAccent == DockMacroAccent.GOLD -> DockDarkColors.Gold
+        effectiveAccent == DockMacroAccent.LIVE -> DockDarkColors.LiveGreen
+        else -> DockDarkColors.InkStrong
     }
     val hintColor = when {
-        !enabled && !lit -> DockOledColors.InkMuted
-        effectiveAccent == DockMacroAccent.LIVE -> DockOledColors.LiveGreen
-        effectiveAccent == DockMacroAccent.AMBER -> DockOledColors.Amber
-        effectiveAccent == DockMacroAccent.GOLD -> DockOledColors.Gold
-        else -> DockOledColors.InkMuted
+        !enabled && !lit -> DockDarkColors.InkMuted
+        effectiveAccent == DockMacroAccent.LIVE -> DockDarkColors.LiveGreen
+        effectiveAccent == DockMacroAccent.AMBER -> DockDarkColors.Yellow
+        effectiveAccent == DockMacroAccent.GOLD -> DockDarkColors.Gold
+        else -> DockDarkColors.InkMuted
     }
 
     Box(
@@ -2301,22 +2271,22 @@ private fun DockModeDropdown(
     var expanded by remember { mutableStateOf(false) }
 
     val activeAccent = when (activeTab) {
-        DockTab.DECK -> DockOledColors.LiveGreen
-        DockTab.HD2 -> DockOledColors.Gold
-        DockTab.INPUT -> DockOledColors.Cyan
-        DockTab.DISPLAY -> DockOledColors.InkStrong
+        DockTab.DECK -> DockDarkColors.InkStrong
+        DockTab.HD2 -> DockDarkColors.Gold
+        DockTab.INPUT -> DockDarkColors.Cyan
+        DockTab.DISPLAY -> DockDarkColors.LiveGreen
     }
     val activeBorder = when (activeTab) {
-        DockTab.DECK -> DockOledColors.BorderLive
-        DockTab.HD2 -> DockOledColors.GoldBorder
-        DockTab.INPUT -> DockOledColors.CyanBorder
-        DockTab.DISPLAY -> DockOledColors.BorderPressed
+        DockTab.DECK -> DockDarkColors.OverflowLine
+        DockTab.HD2 -> DockDarkColors.GoldBorder
+        DockTab.INPUT -> DockDarkColors.CyanBorder
+        DockTab.DISPLAY -> DockDarkColors.LiveBorder
     }
     val activeSurface = when (activeTab) {
-        DockTab.DECK -> DockOledColors.SurfaceLive
-        DockTab.HD2 -> DockOledColors.GoldSurface
-        DockTab.INPUT -> DockOledColors.CyanSurface
-        DockTab.DISPLAY -> DockOledColors.SurfacePressed
+        DockTab.DECK -> DockDarkColors.CardHeader
+        DockTab.HD2 -> DockDarkColors.GoldSurface
+        DockTab.INPUT -> DockDarkColors.CyanSurface
+        DockTab.DISPLAY -> DockDarkColors.LiveSurface
     }
 
     Box {
@@ -2351,30 +2321,30 @@ private fun DockModeDropdown(
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            containerColor = DockOledColors.Canvas,
+            containerColor = DockDarkColors.CardSurface,
             modifier = Modifier
-                .border(1.dp, DockOledColors.BorderPressed)
-                .background(DockOledColors.Canvas)
+                .border(1.dp, DockDarkColors.OverflowLine)
+                .background(DockDarkColors.CardSurface)
         ) {
             DockTab.entries.forEach { tab ->
                 val isSelected = tab == activeTab
                 val tabAccent = when (tab) {
-                    DockTab.DECK -> DockOledColors.LiveGreen
-                    DockTab.HD2 -> DockOledColors.Gold
-                    DockTab.INPUT -> DockOledColors.Cyan
-                    DockTab.DISPLAY -> DockOledColors.InkStrong
+                    DockTab.DECK -> DockDarkColors.InkStrong
+                    DockTab.HD2 -> DockDarkColors.Gold
+                    DockTab.INPUT -> DockDarkColors.Cyan
+                    DockTab.DISPLAY -> DockDarkColors.LiveGreen
                 }
                 val tabSurface = when (tab) {
-                    DockTab.DECK -> DockOledColors.SurfaceLive
-                    DockTab.HD2 -> DockOledColors.GoldSurface
-                    DockTab.INPUT -> DockOledColors.CyanSurface
-                    DockTab.DISPLAY -> DockOledColors.SurfacePressed
+                    DockTab.DECK -> DockDarkColors.CardHeader
+                    DockTab.HD2 -> DockDarkColors.GoldSurface
+                    DockTab.INPUT -> DockDarkColors.CyanSurface
+                    DockTab.DISPLAY -> DockDarkColors.LiveSurface
                 }
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(if (isSelected) tabSurface else DockOledColors.Canvas)
+                        .background(if (isSelected) tabSurface else DockDarkColors.CardSurface)
                         .clickable {
                             expanded = false
                             if (tab != activeTab) {
@@ -2388,12 +2358,12 @@ private fun DockModeDropdown(
                     Box(
                         modifier = Modifier
                             .size(6.dp)
-                            .background(if (isSelected) tabAccent else DockOledColors.OffDot)
+                            .background(if (isSelected) tabAccent else DockDarkColors.OffDot)
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                         Text(
                             text = tab.label,
-                            color = if (isSelected) tabAccent else DockOledColors.InkStrong,
+                            color = if (isSelected) tabAccent else DockDarkColors.InkStrong,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             fontSize = 10.sp,
@@ -2401,7 +2371,7 @@ private fun DockModeDropdown(
                         )
                         Text(
                             text = tab.subtitle,
-                            color = DockOledColors.InkMuted,
+                            color = DockDarkColors.InkMuted,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 8.sp,
                             letterSpacing = 0.6.sp
@@ -2432,29 +2402,29 @@ private fun MiniDockButton(
     )
     val lit = pressed || pulsing
     val borderColor = when {
-        lit && !enabled -> DockOledColors.Amber
-        lit && accentGold -> DockOledColors.Gold
-        lit && selected -> DockOledColors.LiveGreen
-        lit -> DockOledColors.InkStrong
-        accentGold -> DockOledColors.GoldBorder
-        selected -> DockOledColors.BorderLive
-        else -> DockOledColors.Border
+        lit && !enabled -> DockDarkColors.Yellow
+        lit && accentGold -> DockDarkColors.Gold
+        lit && selected -> DockDarkColors.LiveGreen
+        lit -> DockDarkColors.InkStrong
+        accentGold -> DockDarkColors.GoldBorder
+        selected -> DockDarkColors.LiveBorder
+        else -> DockDarkColors.Border
     }
     val bgColor = when {
-        lit && !enabled -> DockOledColors.SurfaceAmber
-        lit && accentGold -> Color(0xFF26200B)
-        lit && selected -> Color(0xFF0E2B14)
-        lit -> Color(0xFF1D1D24)
-        accentGold -> DockOledColors.GoldSurface
-        selected -> DockOledColors.SurfaceLive
-        else -> DockOledColors.Canvas
+        lit && !enabled -> PressedYellowSurface
+        lit && accentGold -> PressedGoldSurface
+        lit && selected -> PressedGreenSurface
+        lit -> DockDarkColors.SurfacePressed
+        accentGold -> DockDarkColors.GoldSurface
+        selected -> DockDarkColors.LiveSurface
+        else -> DockDarkColors.CardSurface
     }
     val inkColor = when {
-        !enabled && !lit -> DockOledColors.InkMuted
-        accentGold -> DockOledColors.Gold
-        selected -> DockOledColors.LiveGreen
-        lit -> DockOledColors.InkStrong
-        else -> DockOledColors.InkPrimary
+        !enabled && !lit -> DockDarkColors.InkMuted
+        accentGold -> DockDarkColors.Gold
+        selected -> DockDarkColors.LiveGreen
+        lit -> DockDarkColors.InkStrong
+        else -> DockDarkColors.InkPrimary
     }
     Box(
         modifier = Modifier
@@ -2488,6 +2458,17 @@ private fun MiniDockButton(
             maxLines = 1
         )
     }
+}
+
+private fun decodeBase64ImageBitmap(raw: String?): ImageBitmap? {
+    if (raw.isNullOrBlank()) return null
+    return runCatching {
+        val payload = raw.substringAfter("base64,", raw).trim()
+        if (payload.isEmpty()) return null
+        val bytes = Base64.decode(payload, Base64.DEFAULT)
+        if (bytes.isEmpty()) return null
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+    }.getOrNull()
 }
 
 private fun legacyPresetActionForId(id: String): DockAction? = when (id) {

@@ -33,7 +33,6 @@ import {
   setDisplayConfig,
   setLaunchOnStartup,
   setMicConfig,
-  setOledBlackout,
   setRunInBackground,
   setSpeakerConfig,
   setTetherGuardPaused,
@@ -753,14 +752,12 @@ export function App() {
     }
   }, []);
 
-  const handleToggleOled = useCallback(async (next: boolean) => {
-    setIpcError(null);
-    try {
-      await setOledBlackout(next);
-      setTelemetry(await getTelemetry());
-    } catch (err) {
-      setIpcError(err instanceof Error ? err.message : String(err));
-    }
+  const handleOpenMacros = useCallback(() => {
+    setMacroEditorOpen(true);
+  }, []);
+
+  const handleCloseMacros = useCallback(() => {
+    setMacroEditorOpen(false);
   }, []);
 
   const handleRunMicTest = useCallback(async () => {
@@ -816,54 +813,57 @@ export function App() {
 
   return (
     <div
-      className={`relative min-h-screen flex flex-col bg-[#f5f5f7] text-[#18181b]${
+      className={`relative min-h-screen flex flex-col bg-[#f3f3f6] text-[#18181b]${
         windowActive ? '' : ' window-inactive'
       }`}
     >
       <InteractiveGridBackground />
 
       <div className="relative z-10 flex flex-1 flex-col">
-        <TopNavbar
-          telemetry={telemetry}
-          isMockBrowser={isMockBrowser}
-          systemSettings={systemSettings}
-          usbTetherStatus={usbTetherStatus}
-          onOpenMacros={() => setMacroEditorOpen(true)}
-          onToggleOledBlackout={handleToggleOled}
-          onDisconnect={handleDisconnect}
-          onToggleRunInBackground={handleToggleRunInBackground}
-          onToggleLaunchOnStartup={handleToggleLaunchOnStartup}
-          onInstallTetherGuard={handleInstallTetherGuard}
-          onUninstallTetherGuard={handleUninstallTetherGuard}
-          onHideToTray={handleHideToTray}
-        />
+        <div className="sticky-top-deck">
+          <div className="sticky-top-deck-surface">
+            <TopNavbar
+              telemetry={telemetry}
+              isMockBrowser={isMockBrowser}
+              systemSettings={systemSettings}
+              usbTetherStatus={usbTetherStatus}
+              onOpenMacros={handleOpenMacros}
+              onDisconnect={handleDisconnect}
+              onToggleRunInBackground={handleToggleRunInBackground}
+              onToggleLaunchOnStartup={handleToggleLaunchOnStartup}
+              onInstallTetherGuard={handleInstallTetherGuard}
+              onUninstallTetherGuard={handleUninstallTetherGuard}
+              onHideToTray={handleHideToTray}
+            />
 
-        {telemetry.connected && telemetry.version_mismatch && !versionMismatchDismissed && (
-          <div
-            role="status"
-            className="w-full border-b border-amber-400 bg-amber-50 text-amber-950"
-          >
-            <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 md:px-6 py-2">
-              <div className="flex items-center gap-2 min-w-0 font-mono text-[10px] sm:text-[11px] font-semibold tracking-wide leading-snug">
-                <AlertTriangle size={13} className="shrink-0 text-amber-700" aria-hidden="true" />
-                <span>
-                  VERSION MISMATCH · PC v{telemetry.app_version} ↔ PHONE v
-                  {telemetry.peer_app_version ?? '?'} — Update both apps for full compatibility
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setVersionMismatchDismissed(true)}
-                aria-label="Dismiss version mismatch warning"
-                className="shrink-0 inline-flex h-6 w-6 items-center justify-center border border-amber-400/80 bg-amber-100/80 font-mono text-xs font-bold text-amber-900 hover:bg-amber-200 hover:border-amber-600 transition-colors cursor-pointer"
+            {telemetry.connected && telemetry.version_mismatch && !versionMismatchDismissed ? (
+              <div
+                role="status"
+                className="relative z-10 w-full border-b border-amber-300/90 bg-amber-50/95 text-amber-950"
               >
-                ×
-              </button>
-            </div>
-          </div>
-        )}
+                <div className="mx-auto flex max-w-6xl items-center justify-between gap-3 px-4 md:px-6 py-2">
+                  <div className="flex items-center gap-2 min-w-0 font-mono text-[10px] sm:text-[11px] font-semibold tracking-wide leading-snug">
+                    <AlertTriangle size={13} className="shrink-0 text-amber-700" aria-hidden="true" />
+                    <span>
+                      VERSION MISMATCH · PC v{telemetry.app_version} ↔ PHONE v
+                      {telemetry.peer_app_version ?? '?'} — Update both apps for full compatibility
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setVersionMismatchDismissed(true)}
+                    aria-label="Dismiss version mismatch warning"
+                    className="shrink-0 inline-flex h-6 w-6 items-center justify-center border border-amber-400/80 bg-amber-100/80 font-mono text-xs font-bold text-amber-900 hover:bg-amber-200 hover:border-amber-600 transition-colors cursor-pointer"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            ) : null}
 
-        <TelemetryStrip telemetry={telemetry} />
+            <TelemetryStrip telemetry={telemetry} />
+          </div>
+        </div>
 
         {activeError && (
           <div
@@ -938,7 +938,7 @@ export function App() {
       <MacroEditorModal
         open={macroEditorOpen}
         connected={telemetry.connected}
-        onClose={() => setMacroEditorOpen(false)}
+        onClose={handleCloseMacros}
       />
     </div>
   );

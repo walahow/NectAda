@@ -127,10 +127,29 @@ class TouchpadGestureEngineTest {
         assertEquals(TouchpadHzMode.MAX, decoded.touchpadHz)
         assertTrue(decoded.modifierHoldOnly)
 
-        // Fallback & clamping on malformed / out-of-range inputs.
+        // Default config enforces LMR_BUTTONS + hold-only modifiers.
+        val defaults = InputPadConfig()
+        assertEquals(TouchpadMode.LMR_BUTTONS, defaults.touchpadMode)
+        assertTrue(defaults.modifierHoldOnly)
+
+        // Fallback & clamping on malformed / out-of-range / legacy inputs.
         assertEquals(InputPadConfig(), InputPadPrefsStore.decode(null))
         assertEquals(InputPadConfig(), InputPadPrefsStore.decode("{broken json"))
-        val clamped = InputPadConfig(pointerSpeed = 99f, scrollSpeed = -4f).sanitized()
+        val legacyDecoded = InputPadPrefsStore.decode(
+            """{"touchpadMode":"GESTURE","modifierHoldOnly":false,"pointerSpeed":1.5}"""
+        )
+        assertEquals(TouchpadMode.LMR_BUTTONS, legacyDecoded.touchpadMode)
+        assertTrue(legacyDecoded.modifierHoldOnly)
+        assertEquals(1.5f, legacyDecoded.pointerSpeed, 1e-4f)
+
+        val clamped = InputPadConfig(
+            touchpadMode = TouchpadMode.GESTURE,
+            pointerSpeed = 99f,
+            scrollSpeed = -4f,
+            modifierHoldOnly = false
+        ).sanitized()
+        assertEquals(TouchpadMode.LMR_BUTTONS, clamped.touchpadMode)
+        assertTrue(clamped.modifierHoldOnly)
         assertEquals(InputPadConfig.MAX_POINTER_SPEED, clamped.pointerSpeed, 1e-4f)
         assertEquals(InputPadConfig.MIN_SCROLL_SPEED, clamped.scrollSpeed, 1e-4f)
     }

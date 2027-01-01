@@ -851,8 +851,12 @@ pub enum ControlMessage {
         media_title: Option<String>,
         media_artist: Option<String>,
         media_playing: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_thumbnail_b64: Option<String>,
         clipboard_kind: ClipboardKind,
         clipboard_preview: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_image_b64: Option<String>,
     },
     SyncDockMacros {
         macros: Vec<DockMacroButton>,
@@ -1073,12 +1077,40 @@ mod tests {
             media_title: Some("Midnight City".to_string()),
             media_artist: Some("M83".to_string()),
             media_playing: true,
-            clipboard_kind: ClipboardKind::Text,
-            clipboard_preview: Some("cargo test --workspace".to_string()),
+            media_thumbnail_b64: Some("/9j/4AAQSkZJRg==".to_string()),
+            clipboard_kind: ClipboardKind::Image,
+            clipboard_preview: Some("IMAGE COPIED".to_string()),
+            clipboard_image_b64: Some("/9j/2wBDAAgGBgc=".to_string()),
         };
         let framed_state = encode_control_frame(&state).unwrap();
+        let state_json = std::str::from_utf8(&framed_state[4..]).unwrap();
+        assert!(state_json.contains(r#""media_thumbnail_b64":"/9j/4AAQSkZJRg==""#));
+        assert!(state_json.contains(r#""clipboard_image_b64":"/9j/2wBDAAgGBgc=""#));
         let decoded_state: ControlMessage = serde_json::from_slice(&framed_state[4..]).unwrap();
         assert_eq!(decoded_state, state);
+
+        let state_no_imgs = ControlMessage::DockState {
+            speaker_enabled: true,
+            mic_enabled: false,
+            camera_enabled: false,
+            torch_enabled: false,
+            lens: CameraLens::Front,
+            media_source: None,
+            media_title: None,
+            media_artist: None,
+            media_playing: false,
+            media_thumbnail_b64: None,
+            clipboard_kind: ClipboardKind::Empty,
+            clipboard_preview: None,
+            clipboard_image_b64: None,
+        };
+        let framed_no_imgs = encode_control_frame(&state_no_imgs).unwrap();
+        let no_imgs_json = std::str::from_utf8(&framed_no_imgs[4..]).unwrap();
+        assert!(!no_imgs_json.contains("media_thumbnail_b64"));
+        assert!(!no_imgs_json.contains("clipboard_image_b64"));
+        let decoded_no_imgs: ControlMessage =
+            serde_json::from_slice(&framed_no_imgs[4..]).unwrap();
+        assert_eq!(decoded_no_imgs, state_no_imgs);
 
         let sync = ControlMessage::SyncDockMacros {
             macros: vec![
@@ -1112,6 +1144,30 @@ mod tests {
         assert!(std::str::from_utf8(&rm_framed[4..])
             .unwrap()
             .contains(r#""type":"run_custom_macro""#));
+    }
+
+    #[test]
+    fn dock_state_image_fields_are_optional_and_backward_compatible() {
+        let legacy_dock_state = r#"{"type":"dock_state","speaker_enabled":true,"mic_enabled":false,"camera_enabled":true,"torch_enabled":false,"lens":"front","media_source":"SPOTIFY","media_title":"Midnight City","media_artist":"M83","media_playing":true,"clipboard_kind":"text","clipboard_preview":"hello"}"#;
+        let decoded: ControlMessage = serde_json::from_str(legacy_dock_state).unwrap();
+        assert_eq!(
+            decoded,
+            ControlMessage::DockState {
+                speaker_enabled: true,
+                mic_enabled: false,
+                camera_enabled: true,
+                torch_enabled: false,
+                lens: CameraLens::Front,
+                media_source: Some("SPOTIFY".to_string()),
+                media_title: Some("Midnight City".to_string()),
+                media_artist: Some("M83".to_string()),
+                media_playing: true,
+                media_thumbnail_b64: None,
+                clipboard_kind: ClipboardKind::Text,
+                clipboard_preview: Some("hello".to_string()),
+                clipboard_image_b64: None,
+            }
+        );
     }
 
     #[test]

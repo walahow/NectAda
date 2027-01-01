@@ -1390,8 +1390,10 @@ class LinkForegroundService : Service() {
                             mediaTitle = msg.mediaTitle,
                             mediaArtist = msg.mediaArtist,
                             mediaPlaying = msg.mediaPlaying,
+                            mediaThumbnailB64 = msg.mediaThumbnailB64,
                             clipboardKind = msg.clipboardKind,
-                            clipboardPreview = msg.clipboardPreview
+                            clipboardPreview = msg.clipboardPreview,
+                            clipboardImageB64 = msg.clipboardImageB64
                         )
                     )
                 }

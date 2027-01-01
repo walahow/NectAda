@@ -1,46 +1,33 @@
 package com.nectada.ui
 
-import android.app.Activity
-import android.content.Context
-import android.graphics.Typeface
 import android.os.SystemClock
-import android.text.Editable
-import android.text.InputType
-import android.text.TextWatcher
-import android.util.TypedValue
 import android.view.HapticFeedbackConstants
-import android.view.KeyEvent
-import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -55,60 +42,64 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PointMode
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
 import com.nectada.net.HidButton
 import com.nectada.service.LinkUiState
-import kotlinx.coroutines.delay
 import java.util.Locale
+import kotlin.math.abs
+
+private const val HOLD_TO_EDIT_MS = 500L
 
 private object InputOledPalette {
-    val Canvas = Color(0xFF000000)
-    val Border = Color(0xFF222228)
-    val BorderPressed = Color(0xFF52525B)
-    val SurfacePressed = Color(0xFF141418)
-    val InkStrong = Color(0xFFD4D4D8)
-    val InkPrimary = Color(0xFFA1A1AA)
-    val InkMuted = Color(0xFF52525B)
-    val InkDim = Color(0xFF3A3A44)
-    val GridDot = Color(0xFF14141A)
-    val CropMark = Color(0xFF2E2E38)
+    val Canvas = DockDarkColors.Canvas
+    val CardSurface = DockDarkColors.CardSurface
+    val Border = DockDarkColors.Border
+    val BorderPressed = DockDarkColors.OverflowLine
+    val SurfacePressed = DockDarkColors.SurfacePressed
+    val InkStrong = DockDarkColors.InkStrong
+    val InkPrimary = DockDarkColors.InkPrimary
+    val InkMuted = DockDarkColors.InkMuted
+    val InkDim = DockDarkColors.InkDim
+    val GridDot = Color(0xFF1F1F28)
+    val CropMark = DockDarkColors.OverflowLine
 
-    val Cyan = Color(0xFF49ADC9)
-    val CyanBorder = Color(0xFF1F4B58)
-    val CyanSurface = Color(0xFF061317)
+    val Cyan = DockDarkColors.Cyan
+    val CyanBorder = DockDarkColors.CyanBorder
+    val CyanSurface = DockDarkColors.CyanSurface
 
-    val LiveGreen = Color(0xFF239E3B)
-    val LiveBorder = Color(0xFF1A4D26)
-    val LiveSurface = Color(0xFF07140A)
+    val LiveGreen = DockDarkColors.LiveGreen
+    val LiveBorder = DockDarkColors.LiveBorder
+    val LiveSurface = DockDarkColors.LiveSurface
 
-    val Amber = Color(0xFFD97706)
-    val AmberBorder = Color(0xFF5A370D)
-    val AmberSurface = Color(0xFF140D04)
+    val Yellow = DockDarkColors.Yellow
+    val YellowBorder = DockDarkColors.YellowBorder
+    val YellowSurface = DockDarkColors.YellowSurface
 
-    val Gold = Color(0xFFC9B269)
-    val GoldBorder = Color(0xFF5A4E27)
-    val GoldSurface = Color(0xFF141106)
+    val Gold = DockDarkColors.Gold
+    val GoldBorder = DockDarkColors.GoldBorder
+    val GoldSurface = DockDarkColors.GoldSurface
 }
 
 @Composable
@@ -117,19 +108,16 @@ internal fun InputDockSection(
     topBar: @Composable () -> Unit,
     config: InputPadConfig,
     editing: Boolean,
-    imeOpen: Boolean,
     tuningOpen: Boolean,
+    onEnterEditing: () -> Unit,
     onUpdateConfig: (InputPadConfig) -> Unit,
     onResetLayout: () -> Unit,
-    onToggleIme: (Boolean) -> Unit,
-    onToggleTuning: () -> Unit,
     onActivity: () -> Unit,
     onHidMouseMove: (Int, Int) -> Unit,
     onHidMouseButton: (HidButton, Boolean) -> Unit,
     onHidMouseWheel: (Int, Int) -> Unit,
     onHidKey: (Int, Boolean, Boolean) -> Unit,
-    onHidReleaseAll: () -> Unit,
-    onInputText: (String) -> Unit
+    onHidReleaseAll: () -> Unit
 ) {
     val view = LocalView.current
     val modifierStates = remember { mutableStateMapOf<ModifierKey, ModifierLatchState>() }
@@ -183,179 +171,45 @@ internal fun InputDockSection(
         }
     }
 
-    LaunchedEffect(editing, imeOpen) {
-        if (editing || imeOpen) {
+    LaunchedEffect(editing) {
+        if (editing) {
             gestureEngine.reset()
         }
     }
 
-    val activeModifiers = ModifierKey.entries.filter {
-        (modifierStates[it] ?: ModifierLatchState.OFF) != ModifierLatchState.OFF
-    }
-
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .then(if (imeOpen) Modifier.imePadding() else Modifier),
+        modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(if (editing) 4.dp else 6.dp)
     ) {
         topBar()
 
-        // Sub-header: mode badge, active modifiers, GESTURE/L·M·R switch, IME toggle, TUNE toggle
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, InputOledPalette.Border)
-                .background(InputOledPalette.Canvas)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                modifier = Modifier.weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "// KB_TOUCHPAD",
-                    color = InputOledPalette.Cyan,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 9.5.sp,
-                    letterSpacing = 1.0.sp,
-                    maxLines = 1
-                )
-
-                if (activeModifiers.isNotEmpty()) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable {
-                            curOnActivity()
-                            view.performNectAdaTapHaptic()
-                            releaseAllLocalAndRemote()
-                        }
-                    ) {
-                        for (mod in activeModifiers) {
-                            val st = modifierStates[mod] ?: ModifierLatchState.OFF
-                            val accent = if (st == ModifierLatchState.LOCKED) {
-                                InputOledPalette.LiveGreen
-                            } else {
-                                InputOledPalette.Amber
-                            }
-                            Text(
-                                text = if (st == ModifierLatchState.LOCKED) "[${mod.label}*]" else "[${mod.label}]",
-                                color = accent,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 8.5.sp,
-                                maxLines = 1
-                            )
-                        }
-                    }
-                } else {
-                    Text(
-                        text = when {
-                            !state.isLinked -> "DISCONNECTED"
-                            imeOpen -> "GBOARD IME"
-                            else -> "${config.touchpadMode.label} · ${String.format(Locale.US, "%.1fx", config.pointerSpeed)} · ${config.touchpadHz.label}"
-                        },
-                        color = if (state.isLinked) InputOledPalette.InkMuted else InputOledPalette.Amber,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 8.5.sp,
-                        letterSpacing = 0.6.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                if (!imeOpen) {
-                    val isHold = config.modifierHoldOnly
-                    InputChipButton(
-                        label = if (isHold) "MOD:HOLD" else "MOD:TOG",
-                        accent = if (isHold) InputOledPalette.LiveGreen else InputOledPalette.Amber,
-                        border = if (isHold) InputOledPalette.LiveBorder else InputOledPalette.AmberBorder,
-                        surface = if (isHold) InputOledPalette.LiveSurface else InputOledPalette.AmberSurface,
-                        onClick = {
-                            curOnActivity()
-                            view.performNectAdaTapHaptic()
-                            releaseAllLocalAndRemote()
-                            onUpdateConfig(config.copy(modifierHoldOnly = !isHold))
-                        }
-                    )
-
-                    val isLmr = config.touchpadMode == TouchpadMode.LMR_BUTTONS
-                    InputChipButton(
-                        label = config.touchpadMode.label,
-                        accent = if (isLmr) InputOledPalette.Cyan else InputOledPalette.InkStrong,
-                        border = if (isLmr) InputOledPalette.CyanBorder else InputOledPalette.Border,
-                        surface = if (isLmr) InputOledPalette.CyanSurface else InputOledPalette.Canvas,
-                        onClick = {
-                            curOnActivity()
-                            view.performNectAdaTapHaptic()
-                            val nextMode = if (isLmr) TouchpadMode.GESTURE else TouchpadMode.LMR_BUTTONS
-                            onUpdateConfig(config.copy(touchpadMode = nextMode))
-                        }
-                    )
-                }
-
-                InputChipButton(
-                    label = if (imeOpen) "IME:ON" else "IME",
-                    accent = if (imeOpen) InputOledPalette.LiveGreen else InputOledPalette.InkStrong,
-                    border = if (imeOpen) InputOledPalette.LiveBorder else InputOledPalette.Border,
-                    surface = if (imeOpen) InputOledPalette.LiveSurface else InputOledPalette.Canvas,
-                    onClick = {
-                        curOnActivity()
-                        view.performNectAdaTapHaptic()
-                        onToggleIme(!imeOpen)
-                    }
-                )
-
-                if (!imeOpen) {
-                    InputChipButton(
-                        label = if (tuningOpen) "TUNE*" else "TUNE",
-                        accent = if (tuningOpen) InputOledPalette.Gold else InputOledPalette.InkPrimary,
-                        border = if (tuningOpen) InputOledPalette.GoldBorder else InputOledPalette.Border,
-                        surface = if (tuningOpen) InputOledPalette.GoldSurface else InputOledPalette.Canvas,
-                        onClick = {
-                            curOnActivity()
-                            view.performNectAdaTapHaptic()
-                            onToggleTuning()
-                        }
-                    )
-                }
-            }
-        }
-
-        if (tuningOpen && !imeOpen) {
+        if (tuningOpen) {
             InputTuningStrip(
                 config = config,
                 onUpdateConfig = { next ->
                     curOnActivity()
-                    onUpdateConfig(next)
+                    onUpdateConfig(next.sanitized())
                 }
             )
         }
 
-        if (editing && !imeOpen) {
+        if (editing) {
             InputLayoutEditBanner(
                 layout = config.layout,
                 onToggleOrientation = {
                     curOnActivity()
                     view.performNectAdaTapHaptic()
-                    onUpdateConfig(config.copy(layout = config.layout.toggleOrientation()))
+                    onUpdateConfig(config.copy(layout = config.layout.toggleOrientation()).sanitized())
                 },
                 onSwap = {
                     curOnActivity()
                     view.performNectAdaTapHaptic()
-                    onUpdateConfig(config.copy(layout = config.layout.swapSections()))
+                    onUpdateConfig(config.copy(layout = config.layout.swapSections()).sanitized())
                 },
                 onRestoreSection = { id ->
                     curOnActivity()
                     view.performNectAdaTapHaptic()
-                    onUpdateConfig(config.copy(layout = config.layout.toggleVisibility(id)))
+                    onUpdateConfig(config.copy(layout = config.layout.toggleVisibility(id)).sanitized())
                 },
                 onReset = {
                     curOnActivity()
@@ -365,62 +219,31 @@ internal fun InputDockSection(
             )
         }
 
-        if (imeOpen) {
-            ImeQuickTypePanel(
-                enabled = state.isLinked,
-                liveMode = config.imeLiveMode,
-                modifierStates = modifierStates,
-                onModifierStateChange = { mod, st ->
-                    modifierStates[mod] = st
-                },
-                onToggleLiveMode = {
-                    curOnActivity()
-                    view.performNectAdaTapHaptic()
-                    onUpdateConfig(config.copy(imeLiveMode = !config.imeLiveMode))
-                },
-                onHidKey = { scan, ext, pressed ->
-                    curOnActivity()
-                    if (curLinked) curOnHidKey(scan, ext, pressed)
-                },
-                onInputText = { text ->
-                    curOnActivity()
-                    if (curLinked && text.isNotEmpty()) onInputText(text)
-                },
-                onClose = {
-                    curOnActivity()
-                    view.performNectAdaTapHaptic()
-                    onToggleIme(false)
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            )
-        } else {
-            MalleableInputBody(
-                state = state,
-                config = config,
-                editing = editing,
-                gestureEngine = gestureEngine,
-                modifierStates = modifierStates,
-                onModifierStateChange = { mod, st -> modifierStates[mod] = st },
-                onUpdateLayout = { nextLayout ->
-                    curOnActivity()
-                    onUpdateConfig(config.copy(layout = nextLayout))
-                },
-                onHidMouseButton = { btn, pressed ->
-                    curOnActivity()
-                    if (curLinked) curOnMouseButton(btn, pressed)
-                },
-                onHidKey = { scan, ext, pressed ->
-                    curOnActivity()
-                    if (curLinked) curOnHidKey(scan, ext, pressed)
-                },
-                onActivity = curOnActivity,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            )
-        }
+        MalleableInputBody(
+            state = state,
+            config = config,
+            editing = editing,
+            gestureEngine = gestureEngine,
+            modifierStates = modifierStates,
+            onModifierStateChange = { mod, st -> modifierStates[mod] = st },
+            onEnterEditing = onEnterEditing,
+            onUpdateLayout = { nextLayout ->
+                curOnActivity()
+                onUpdateConfig(config.copy(layout = nextLayout).sanitized())
+            },
+            onHidMouseButton = { btn, pressed ->
+                curOnActivity()
+                if (curLinked) curOnMouseButton(btn, pressed)
+            },
+            onHidKey = { scan, ext, pressed ->
+                curOnActivity()
+                if (curLinked) curOnHidKey(scan, ext, pressed)
+            },
+            onActivity = curOnActivity,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+        )
     }
 }
 
@@ -432,6 +255,7 @@ private fun MalleableInputBody(
     gestureEngine: TouchpadGestureEngine,
     modifierStates: Map<ModifierKey, ModifierLatchState>,
     onModifierStateChange: (ModifierKey, ModifierLatchState) -> Unit,
+    onEnterEditing: () -> Unit,
     onUpdateLayout: (InputLayoutConfig) -> Unit,
     onHidMouseButton: (HidButton, Boolean) -> Unit,
     onHidKey: (Int, Boolean, Boolean) -> Unit,
@@ -511,15 +335,26 @@ private fun MalleableInputBody(
             modifier = slotModifier
         ) {
             when (sectionId) {
-                InputSectionId.KEYBOARD -> OledPcKeyboard(
-                    enabled = state.isLinked && !editing,
-                    modifierHoldOnly = config.modifierHoldOnly,
-                    modifierStates = modifierStates,
-                    onModifierStateChange = onModifierStateChange,
-                    onKeyEvent = onHidKey,
-                    onActivity = onActivity,
-                    modifier = Modifier.fillMaxSize()
-                )
+                InputSectionId.KEYBOARD -> OledDraftingFrame(
+                    modifier = Modifier.fillMaxSize(),
+                    backgroundColor = InputOledPalette.Canvas,
+                    borderColor = InputOledPalette.Border,
+                    overflowColor = DockDarkColors.OverflowLine,
+                    longOverflow = 5.dp,
+                    shortOverflow = 2.dp
+                ) {
+                    OledPcKeyboard(
+                        enabled = state.isLinked && !editing,
+                        modifierHoldOnly = true,
+                        modifierStates = modifierStates,
+                        onModifierStateChange = onModifierStateChange,
+                        onKeyEvent = onHidKey,
+                        onActivity = onActivity,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(4.dp)
+                    )
+                }
 
                 InputSectionId.TOUCHPAD -> TouchpadTile(
                     enabled = state.isLinked && !editing,
@@ -534,13 +369,45 @@ private fun MalleableInputBody(
     }
 
     Box(
-        modifier = modifier.onSizeChanged {
-            bodyWidthPx = it.width.coerceAtLeast(1)
-            bodyHeightPx = it.height.coerceAtLeast(1)
-        }
+        modifier = modifier
+            .padding(5.dp)
+            .onSizeChanged {
+                bodyWidthPx = it.width.coerceAtLeast(1)
+                bodyHeightPx = it.height.coerceAtLeast(1)
+            }
     ) {
         if (visible.size == 1) {
-            renderSlot(visible[0], Modifier.fillMaxSize())
+            if (editing) {
+                renderSlot(visible[0], Modifier.fillMaxSize())
+            } else if (layout.splitOrientation == InputSplitOrientation.SIDE_BY_SIDE) {
+                Row(modifier = Modifier.fillMaxSize()) {
+                    renderSlot(
+                        visible[0],
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    InputHoldDividerVertical(
+                        width = 12.dp,
+                        onActivity = onActivity,
+                        onEnterEditing = onEnterEditing
+                    )
+                }
+            } else {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    renderSlot(
+                        visible[0],
+                        Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    )
+                    InputHoldDividerHorizontal(
+                        height = 12.dp,
+                        onActivity = onActivity,
+                        onEnterEditing = onEnterEditing
+                    )
+                }
+            }
         } else if (layout.splitOrientation == InputSplitOrientation.SIDE_BY_SIDE) {
             Row(modifier = Modifier.fillMaxSize()) {
                 renderSlot(
@@ -559,7 +426,11 @@ private fun MalleableInputBody(
                         }
                     )
                 } else {
-                    Spacer(modifier = Modifier.width(6.dp))
+                    InputHoldDividerVertical(
+                        width = 14.dp,
+                        onActivity = onActivity,
+                        onEnterEditing = onEnterEditing
+                    )
                 }
                 renderSlot(
                     visible[1],
@@ -586,7 +457,11 @@ private fun MalleableInputBody(
                         }
                     )
                 } else {
-                    Spacer(modifier = Modifier.height(6.dp))
+                    InputHoldDividerHorizontal(
+                        height = 14.dp,
+                        onActivity = onActivity,
+                        onEnterEditing = onEnterEditing
+                    )
                 }
                 renderSlot(
                     visible[1],
@@ -595,6 +470,194 @@ private fun MalleableInputBody(
                         .fillMaxWidth()
                 )
             }
+        }
+    }
+}
+
+/**
+ * Architectural vertical divider seam between Keyboard and Touchpad (or edge fallback when one
+ * section is hidden). Holding steadily for 500ms enters malleable layout edit mode with haptic
+ * confirmation and animated gold progress feedback.
+ */
+@Composable
+private fun InputHoldDividerVertical(
+    width: Dp,
+    onActivity: () -> Unit,
+    onEnterEditing: () -> Unit
+) {
+    val view = LocalView.current
+    var holding by remember { mutableStateOf(false) }
+    val curOnActivity by rememberUpdatedState(onActivity)
+    val curOnEnterEditing by rememberUpdatedState(onEnterEditing)
+
+    val holdProgress = animateFloatAsState(
+        targetValue = if (holding) 1f else 0f,
+        animationSpec = tween(durationMillis = if (holding) 480 else 110),
+        label = "vDividerHoldProgress"
+    )
+
+    Box(
+        modifier = Modifier
+            .width(width)
+            .fillMaxHeight()
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    holding = true
+                    val startPos = down.position
+                    val slopPx = viewConfiguration.touchSlop * 1.5f
+                    val releasedEarly = try {
+                        withTimeoutOrNull(HOLD_TO_EDIT_MS) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed) {
+                                    return@withTimeoutOrNull true
+                                }
+                                if ((change.position - startPos).getDistance() > slopPx) {
+                                    return@withTimeoutOrNull true
+                                }
+                                change.consume()
+                            }
+                        }
+                    } finally {
+                        holding = false
+                    }
+                    if (releasedEarly == null) {
+                        curOnActivity()
+                        view.performNectAdaConfirmHaptic()
+                        curOnEnterEditing()
+                        waitForUpOrCancellation()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val hairlinePx = 1.dp.toPx()
+            val p = holdProgress.value
+
+            // Centered subtle 1.dp architectural hairline
+            drawLine(
+                color = if (p > 0.02f) InputOledPalette.YellowBorder else InputOledPalette.Border,
+                start = Offset(cx, 6.dp.toPx()),
+                end = Offset(cx, size.height - 6.dp.toPx()),
+                strokeWidth = hairlinePx
+            )
+
+            // Animated hold-to-edit progress sweep growing outward from the center grip
+            if (p > 0.01f) {
+                val halfSpan = ((size.height * 0.5f) - 6.dp.toPx()).coerceAtLeast(1f) * p
+                drawLine(
+                    color = InputOledPalette.Yellow,
+                    start = Offset(cx, cy - halfSpan),
+                    end = Offset(cx, cy + halfSpan),
+                    strokeWidth = 2.dp.toPx()
+                )
+            }
+
+            // Crisp 3-dot grip mark in OverflowLine (highlights gold/yellow while holding)
+            val gripColor = if (p > 0.02f) InputOledPalette.Yellow else DockDarkColors.OverflowLine
+            val dotRadius = 1.25.dp.toPx()
+            val dotSpacing = 6.dp.toPx()
+            drawCircle(gripColor, dotRadius, Offset(cx, cy - dotSpacing))
+            drawCircle(gripColor, dotRadius, Offset(cx, cy))
+            drawCircle(gripColor, dotRadius, Offset(cx, cy + dotSpacing))
+        }
+    }
+}
+
+/**
+ * Architectural horizontal divider seam between stacked sections (or bottom edge fallback).
+ * Holding steadily for 500ms enters layout edit mode with haptic and visual confirmation.
+ */
+@Composable
+private fun InputHoldDividerHorizontal(
+    height: Dp,
+    onActivity: () -> Unit,
+    onEnterEditing: () -> Unit
+) {
+    val view = LocalView.current
+    var holding by remember { mutableStateOf(false) }
+    val curOnActivity by rememberUpdatedState(onActivity)
+    val curOnEnterEditing by rememberUpdatedState(onEnterEditing)
+
+    val holdProgress = animateFloatAsState(
+        targetValue = if (holding) 1f else 0f,
+        animationSpec = tween(durationMillis = if (holding) 480 else 110),
+        label = "hDividerHoldProgress"
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(height)
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    holding = true
+                    val startPos = down.position
+                    val slopPx = viewConfiguration.touchSlop * 1.5f
+                    val releasedEarly = try {
+                        withTimeoutOrNull(HOLD_TO_EDIT_MS) {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null || !change.pressed) {
+                                    return@withTimeoutOrNull true
+                                }
+                                if ((change.position - startPos).getDistance() > slopPx) {
+                                    return@withTimeoutOrNull true
+                                }
+                                change.consume()
+                            }
+                        }
+                    } finally {
+                        holding = false
+                    }
+                    if (releasedEarly == null) {
+                        curOnActivity()
+                        view.performNectAdaConfirmHaptic()
+                        curOnEnterEditing()
+                        waitForUpOrCancellation()
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val cx = size.width * 0.5f
+            val cy = size.height * 0.5f
+            val hairlinePx = 1.dp.toPx()
+            val p = holdProgress.value
+
+            drawLine(
+                color = if (p > 0.02f) InputOledPalette.YellowBorder else InputOledPalette.Border,
+                start = Offset(6.dp.toPx(), cy),
+                end = Offset(size.width - 6.dp.toPx(), cy),
+                strokeWidth = hairlinePx
+            )
+
+            if (p > 0.01f) {
+                val halfSpan = ((size.width * 0.5f) - 6.dp.toPx()).coerceAtLeast(1f) * p
+                drawLine(
+                    color = InputOledPalette.Yellow,
+                    start = Offset(cx - halfSpan, cy),
+                    end = Offset(cx + halfSpan, cy),
+                    strokeWidth = 2.dp.toPx()
+                )
+            }
+
+            val gripColor = if (p > 0.02f) InputOledPalette.Yellow else DockDarkColors.OverflowLine
+            val dotRadius = 1.25.dp.toPx()
+            val dotSpacing = 6.dp.toPx()
+            drawCircle(gripColor, dotRadius, Offset(cx - dotSpacing, cy))
+            drawCircle(gripColor, dotRadius, Offset(cx, cy))
+            drawCircle(gripColor, dotRadius, Offset(cx + dotSpacing, cy))
         }
     }
 }
@@ -617,7 +680,7 @@ private fun TouchpadTile(
     var surfaceSizePx by remember { mutableStateOf(IntSize.Zero) }
     var edgeDir by remember { mutableStateOf(0f to 0f) }
 
-    // VSync-paced Edge-Motion ticker (60/90/120/MAX Hz) while 1 finger is held down on the touchpad.
+    // VSync-paced Edge-Motion ticker while 1 finger is held down on the touchpad.
     LaunchedEffect(activePoints.size == 1, enabled) {
         if (!enabled || activePoints.size != 1) {
             edgeDir = 0f to 0f
@@ -642,18 +705,13 @@ private fun TouchpadTile(
 
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Box(
+        OledDraftingFrame(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
                 .onSizeChanged { surfaceSizePx = it }
-                .border(
-                    width = if (activePoints.isNotEmpty()) 1.5.dp else 1.dp,
-                    color = if (activePoints.isNotEmpty()) InputOledPalette.CyanBorder else InputOledPalette.Border
-                )
-                .background(InputOledPalette.Canvas)
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
@@ -698,47 +756,78 @@ private fun TouchpadTile(
                             }
                         }
                     }
-                }
+                },
+            backgroundColor = InputOledPalette.CardSurface,
+            borderColor = if (activePoints.isNotEmpty()) InputOledPalette.CyanBorder else InputOledPalette.Border,
+            overflowColor = if (activePoints.isNotEmpty()) InputOledPalette.Cyan else DockDarkColors.OverflowLine,
+            longOverflow = 5.dp,
+            shortOverflow = 2.dp
         ) {
-            // Burn-in safe architectural OLED tracking canvas
+            // Subtle NectAda Bayer dither corner accent (cached, zero per-frame allocations)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .bayerDither(
+                        dotColor = DockDarkColors.InkMuted,
+                        alpha = 0.06f,
+                        fade = DitherFade.BOTTOM_RIGHT
+                    )
+            )
+
+            // Cached architectural micro-dot matrix + registration crop marks (rebuilt only on resize)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .drawWithCache {
+                        val w = size.width
+                        val h = size.height
+                        val step = 28.dp.toPx().coerceAtLeast(8f)
+                        val dotSize = 1.6.dp.toPx()
+                        val dots = ArrayList<Offset>()
+                        var x = step
+                        while (x < w - 10f) {
+                            var y = step
+                            while (y < h - 10f) {
+                                dots.add(Offset(x, y))
+                                y += step
+                            }
+                            x += step
+                        }
+                        val m = 8.dp.toPx()
+                        val len = 10.dp.toPx()
+                        val stroke = 1.dp.toPx()
+
+                        onDrawBehind {
+                            if (dots.isNotEmpty()) {
+                                drawPoints(
+                                    points = dots,
+                                    pointMode = PointMode.Points,
+                                    color = InputOledPalette.GridDot,
+                                    strokeWidth = dotSize,
+                                    cap = StrokeCap.Square
+                                )
+                            }
+                            drawLine(InputOledPalette.CropMark, Offset(m, m), Offset(m + len, m), stroke)
+                            drawLine(InputOledPalette.CropMark, Offset(m, m), Offset(m, m + len), stroke)
+                            drawLine(InputOledPalette.CropMark, Offset(w - m, m), Offset(w - m - len, m), stroke)
+                            drawLine(InputOledPalette.CropMark, Offset(w - m, m), Offset(w - m, m + len), stroke)
+                            drawLine(InputOledPalette.CropMark, Offset(m, h - m), Offset(m + len, h - m), stroke)
+                            drawLine(InputOledPalette.CropMark, Offset(m, h - m), Offset(m, h - m - len), stroke)
+                            drawLine(InputOledPalette.CropMark, Offset(w - m, h - m), Offset(w - m - len, h - m), stroke)
+                            drawLine(InputOledPalette.CropMark, Offset(w - m, h - m), Offset(w - m, h - m - len), stroke)
+                        }
+                    }
+            )
+
+            // Live interactive overlay: 2-stage edge-motion glow + finger tracking reticle
+            val reticleStroke = remember(density) { Stroke(width = 1f * density) }
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
 
-                // Whisper-dim micro-dot reference grid
-                val step = 28.dp.toPx()
-                val dotRadius = 0.85.dp.toPx()
-                var x = step
-                while (x < w - 10f) {
-                    var y = step
-                    while (y < h - 10f) {
-                        drawCircle(
-                            color = InputOledPalette.GridDot,
-                            radius = dotRadius,
-                            center = Offset(x, y)
-                        )
-                        y += step
-                    }
-                    x += step
-                }
-
-                // Subtle corner registration crop marks
-                val m = 8.dp.toPx()
-                val len = 10.dp.toPx()
-                val stroke = 1.dp.toPx()
-                drawLine(InputOledPalette.CropMark, Offset(m, m), Offset(m + len, m), stroke)
-                drawLine(InputOledPalette.CropMark, Offset(m, m), Offset(m, m + len), stroke)
-                drawLine(InputOledPalette.CropMark, Offset(w - m, m), Offset(w - m - len, m), stroke)
-                drawLine(InputOledPalette.CropMark, Offset(w - m, m), Offset(w - m, m + len), stroke)
-                drawLine(InputOledPalette.CropMark, Offset(m, h - m), Offset(m + len, h - m), stroke)
-                drawLine(InputOledPalette.CropMark, Offset(m, h - m), Offset(m, h - m - len), stroke)
-                drawLine(InputOledPalette.CropMark, Offset(w - m, h - m), Offset(w - m - len, h - m), stroke)
-                drawLine(InputOledPalette.CropMark, Offset(w - m, h - m), Offset(w - m, h - m - len), stroke)
-
-                // 2-stage Edge-Motion visual cue: subtle Stage 1 (slow) vs bright Stage 2 (normal/fast)
                 val (ex, ey) = edgeDir
-                val absEx = kotlin.math.abs(ex)
-                val absEy = kotlin.math.abs(ey)
+                val absEx = abs(ex)
+                val absEy = abs(ey)
                 if (absEx > 0f) {
                     val isStage2 = absEx > 0.5f
                     val color = InputOledPalette.Cyan.copy(alpha = if (isStage2) 0.90f else 0.42f)
@@ -754,19 +843,21 @@ private fun TouchpadTile(
                     drawLine(color, Offset(0f, edgeY), Offset(w, edgeY), edgeStroke)
                 }
 
-                // Live tracking crosshair reticle under active finger(s)
-                val reticleColor = InputOledPalette.Cyan.copy(alpha = 0.55f)
-                val r = 14.dp.toPx()
-                val arm = 8.dp.toPx()
-                for (pt in activePoints) {
-                    drawCircle(
-                        color = reticleColor,
-                        radius = r,
-                        center = pt,
-                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx())
-                    )
-                    drawLine(reticleColor, Offset(pt.x - arm, pt.y), Offset(pt.x + arm, pt.y), 1.dp.toPx())
-                    drawLine(reticleColor, Offset(pt.x, pt.y - arm), Offset(pt.x, pt.y + arm), 1.dp.toPx())
+                if (activePoints.isNotEmpty()) {
+                    val reticleColor = InputOledPalette.Cyan.copy(alpha = 0.60f)
+                    val strokePx = 1.dp.toPx()
+                    val r = 14.dp.toPx()
+                    val arm = 8.dp.toPx()
+                    for (pt in activePoints) {
+                        drawCircle(
+                            color = reticleColor,
+                            radius = r,
+                            center = pt,
+                            style = reticleStroke
+                        )
+                        drawLine(reticleColor, Offset(pt.x - arm, pt.y), Offset(pt.x + arm, pt.y), strokePx)
+                        drawLine(reticleColor, Offset(pt.x, pt.y - arm), Offset(pt.x, pt.y + arm), strokePx)
+                    }
                 }
             }
 
@@ -774,12 +865,10 @@ private fun TouchpadTile(
             Text(
                 text = if (!enabled) {
                     "TOUCHPAD STANDBY"
-                } else if (config.touchpadMode == TouchpadMode.LMR_BUTTONS) {
-                    "TRACKPAD · 2F SCROLL · L/M/R BELOW"
                 } else {
-                    "1F MOVE/TAP · 2F R-CLICK/SCROLL · 3F MID"
+                    "1F MOVE/TAP · 2F SCROLL/R-CLICK · 3F MID"
                 },
-                color = InputOledPalette.InkDim,
+                color = InputOledPalette.InkMuted,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 8.sp,
                 letterSpacing = 0.7.sp,
@@ -791,38 +880,37 @@ private fun TouchpadTile(
             )
         }
 
-        if (config.touchpadMode == TouchpadMode.LMR_BUTTONS) {
-            Row(
+        // Always-on physical L · M · R mouse buttons beneath the full multi-touch gesture surface
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            TouchpadHoldButton(
+                label = "LEFT",
+                enabled = enabled,
+                onStateChange = { down -> onMouseButton(HidButton.LEFT, down) },
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(46.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                TouchpadHoldButton(
-                    label = "LEFT",
-                    enabled = enabled,
-                    onStateChange = { down -> onMouseButton(HidButton.LEFT, down) },
-                    modifier = Modifier
-                        .weight(1.35f)
-                        .fillMaxHeight()
-                )
-                TouchpadHoldButton(
-                    label = "MID",
-                    enabled = enabled,
-                    onStateChange = { down -> onMouseButton(HidButton.MIDDLE, down) },
-                    modifier = Modifier
-                        .weight(0.65f)
-                        .fillMaxHeight()
-                )
-                TouchpadHoldButton(
-                    label = "RIGHT",
-                    enabled = enabled,
-                    onStateChange = { down -> onMouseButton(HidButton.RIGHT, down) },
-                    modifier = Modifier
-                        .weight(1.35f)
-                        .fillMaxHeight()
-                )
-            }
+                    .weight(1.35f)
+                    .fillMaxHeight()
+            )
+            TouchpadHoldButton(
+                label = "MID",
+                enabled = enabled,
+                onStateChange = { down -> onMouseButton(HidButton.MIDDLE, down) },
+                modifier = Modifier
+                    .weight(0.65f)
+                    .fillMaxHeight()
+            )
+            TouchpadHoldButton(
+                label = "RIGHT",
+                enabled = enabled,
+                onStateChange = { down -> onMouseButton(HidButton.RIGHT, down) },
+                modifier = Modifier
+                    .weight(1.35f)
+                    .fillMaxHeight()
+            )
         }
     }
 }
@@ -855,7 +943,7 @@ private fun TouchpadHoldButton(
                 width = if (pressed) 1.5.dp else 1.dp,
                 color = if (pressed) InputOledPalette.Cyan else InputOledPalette.Border
             )
-            .background(if (pressed) InputOledPalette.CyanSurface else InputOledPalette.Canvas)
+            .background(if (pressed) InputOledPalette.CyanSurface else InputOledPalette.CardSurface)
             .pointerInput(Unit) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -881,7 +969,7 @@ private fun TouchpadHoldButton(
         Text(
             text = label,
             color = when {
-                !enabled -> InputOledPalette.InkMuted
+                !enabled -> InputOledPalette.InkDim
                 pressed -> InputOledPalette.Cyan
                 else -> InputOledPalette.InkPrimary
             },
@@ -891,352 +979,6 @@ private fun TouchpadHoldButton(
             letterSpacing = 1.0.sp,
             maxLines = 1
         )
-    }
-}
-
-@Composable
-private fun ImeQuickTypePanel(
-    enabled: Boolean,
-    liveMode: Boolean,
-    modifierStates: Map<ModifierKey, ModifierLatchState>,
-    onModifierStateChange: (ModifierKey, ModifierLatchState) -> Unit,
-    onToggleLiveMode: () -> Unit,
-    onHidKey: (Int, Boolean, Boolean) -> Unit,
-    onInputText: (String) -> Unit,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val context = LocalContext.current
-    val view = LocalView.current
-    val activity = context as? Activity
-    val curLiveMode by rememberUpdatedState(liveMode)
-    val curEnabled by rememberUpdatedState(enabled)
-    val curOnHidKey by rememberUpdatedState(onHidKey)
-    val curOnInputText by rememberUpdatedState(onInputText)
-
-    var editTextRef by remember { mutableStateOf<EditText?>(null) }
-    var draftText by remember { mutableStateOf("") }
-    var lastLiveSnapshot by remember { mutableStateOf(IME_SENTINEL) }
-    var suppressWatcher by remember { mutableStateOf(false) }
-
-    fun releaseOneShotModifiers() {
-        for (mod in ModifierKey.entries) {
-            if (modifierStates[mod] == ModifierLatchState.ONE_SHOT) {
-                curOnHidKey(mod.scan, mod.extended, false)
-                onModifierStateChange(mod, ModifierLatchState.OFF)
-            }
-        }
-    }
-
-    fun sendQuickTapKey(scan: Int, extended: Boolean) {
-        if (!curEnabled) {
-            view.performNectAdaRejectHaptic()
-            return
-        }
-        view.performNectAdaTapHaptic()
-        curOnHidKey(scan, extended, true)
-        curOnHidKey(scan, extended, false)
-        releaseOneShotModifiers()
-    }
-
-    fun toggleStickyModifier(mod: ModifierKey) {
-        if (!curEnabled) {
-            view.performNectAdaRejectHaptic()
-            return
-        }
-        view.performNectAdaTapHaptic()
-        val cur = modifierStates[mod] ?: ModifierLatchState.OFF
-        if (cur == ModifierLatchState.OFF) {
-            curOnHidKey(mod.scan, mod.extended, true)
-            onModifierStateChange(mod, ModifierLatchState.ONE_SHOT)
-        } else {
-            curOnHidKey(mod.scan, mod.extended, false)
-            onModifierStateChange(mod, ModifierLatchState.OFF)
-        }
-    }
-
-    fun resetEditFieldForMode(et: EditText, isLive: Boolean) {
-        suppressWatcher = true
-        if (isLive) {
-            lastLiveSnapshot = IME_SENTINEL
-            et.setText(IME_SENTINEL)
-            et.setSelection(IME_SENTINEL.length)
-        } else {
-            draftText = ""
-            et.setText("")
-            et.setSelection(0)
-        }
-        suppressWatcher = false
-    }
-
-    LaunchedEffect(liveMode, editTextRef) {
-        val et = editTextRef ?: return@LaunchedEffect
-        resetEditFieldForMode(et, liveMode)
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            val token = editTextRef?.windowToken ?: view.windowToken
-            imm?.hideSoftInputFromWindow(token, 0)
-            // Restore immersive system bars after Gboard closes.
-            activity?.window?.let { win ->
-                WindowCompat.getInsetsController(win, view)
-                    .hide(WindowInsetsCompat.Type.systemBars())
-            }
-        }
-    }
-
-    Column(
-        modifier = modifier
-            .border(1.dp, InputOledPalette.Border)
-            .background(InputOledPalette.Canvas)
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        // PC modifier & navigation shortcut bar sitting directly above the input field / Gboard
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            InputChipButton(
-                label = "ESC",
-                accent = InputOledPalette.InkStrong,
-                border = InputOledPalette.Border,
-                surface = InputOledPalette.Canvas,
-                onClick = { sendQuickTapKey(0x01, false) }
-            )
-            InputChipButton(
-                label = "TAB",
-                accent = InputOledPalette.InkStrong,
-                border = InputOledPalette.Border,
-                surface = InputOledPalette.Canvas,
-                onClick = { sendQuickTapKey(0x0F, false) }
-            )
-            for (mod in listOf(ModifierKey.CTRL, ModifierKey.ALT, ModifierKey.WIN)) {
-                val active = (modifierStates[mod] ?: ModifierLatchState.OFF) != ModifierLatchState.OFF
-                InputChipButton(
-                    label = mod.label,
-                    accent = if (active) InputOledPalette.Amber else InputOledPalette.InkPrimary,
-                    border = if (active) InputOledPalette.AmberBorder else InputOledPalette.Border,
-                    surface = if (active) InputOledPalette.AmberSurface else InputOledPalette.Canvas,
-                    onClick = { toggleStickyModifier(mod) }
-                )
-            }
-            Spacer(modifier = Modifier.weight(1f))
-            InputChipButton(
-                label = "←",
-                accent = InputOledPalette.InkStrong,
-                border = InputOledPalette.Border,
-                surface = InputOledPalette.Canvas,
-                onClick = { sendQuickTapKey(0x4B, true) }
-            )
-            InputChipButton(
-                label = "↑",
-                accent = InputOledPalette.InkStrong,
-                border = InputOledPalette.Border,
-                surface = InputOledPalette.Canvas,
-                onClick = { sendQuickTapKey(0x48, true) }
-            )
-            InputChipButton(
-                label = "↓",
-                accent = InputOledPalette.InkStrong,
-                border = InputOledPalette.Border,
-                surface = InputOledPalette.Canvas,
-                onClick = { sendQuickTapKey(0x50, true) }
-            )
-            InputChipButton(
-                label = "→",
-                accent = InputOledPalette.InkStrong,
-                border = InputOledPalette.Border,
-                surface = InputOledPalette.Canvas,
-                onClick = { sendQuickTapKey(0x4D, true) }
-            )
-            InputChipButton(
-                label = "BKSP",
-                accent = InputOledPalette.InkStrong,
-                border = InputOledPalette.Border,
-                surface = InputOledPalette.Canvas,
-                onClick = { sendQuickTapKey(0x0E, false) }
-            )
-            InputChipButton(
-                label = "RET",
-                accent = InputOledPalette.Cyan,
-                border = InputOledPalette.CyanBorder,
-                surface = InputOledPalette.CyanSurface,
-                onClick = { sendQuickTapKey(0x1C, false) }
-            )
-        }
-
-        // No-extract-UI EditText row + LIVE/DRAFT mode toggle + SEND/CLOSE
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            InputChipButton(
-                label = if (liveMode) "LIVE" else "DRAFT",
-                accent = if (liveMode) InputOledPalette.LiveGreen else InputOledPalette.Gold,
-                border = if (liveMode) InputOledPalette.LiveBorder else InputOledPalette.GoldBorder,
-                surface = if (liveMode) InputOledPalette.LiveSurface else InputOledPalette.GoldSurface,
-                onClick = onToggleLiveMode
-            )
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(36.dp)
-                    .border(1.dp, InputOledPalette.CyanBorder)
-                    .background(InputOledPalette.Canvas)
-                    .padding(horizontal = 8.dp),
-                contentAlignment = Alignment.CenterStart
-            ) {
-                AndroidView(
-                    modifier = Modifier.fillMaxWidth(),
-                    factory = { ctx ->
-                        EditText(ctx).apply {
-                            background = null
-                            setPadding(0, 4, 0, 4)
-                            setTextColor(0xFFD4D4D8.toInt())
-                            setHintTextColor(0xFF52525B.toInt())
-                            typeface = Typeface.MONOSPACE
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                            isSingleLine = true
-                            inputType = InputType.TYPE_CLASS_TEXT or
-                                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                            // Critical: prevents Android/Gboard from opening fullscreen white Extract UI in landscape!
-                            imeOptions = EditorInfo.IME_ACTION_SEND or
-                                EditorInfo.IME_FLAG_NO_EXTRACT_UI or
-                                EditorInfo.IME_FLAG_NO_FULLSCREEN
-
-                            setOnEditorActionListener { _, actionId, event ->
-                                val isEnter = actionId == EditorInfo.IME_ACTION_SEND ||
-                                    actionId == EditorInfo.IME_ACTION_DONE ||
-                                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
-                                if (isEnter) {
-                                    if (curLiveMode) {
-                                        sendQuickTapKey(0x1C, false)
-                                        resetEditFieldForMode(this, true)
-                                    } else {
-                                        val toSend = text?.toString().orEmpty()
-                                        if (toSend.isNotEmpty() && curEnabled) {
-                                            curOnInputText(toSend)
-                                            releaseOneShotModifiers()
-                                        }
-                                        resetEditFieldForMode(this, false)
-                                    }
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-
-                            setOnKeyListener { _, keyCode, event ->
-                                if (keyCode == KeyEvent.KEYCODE_DEL &&
-                                    event.action == KeyEvent.ACTION_DOWN &&
-                                    curLiveMode &&
-                                    (text == null || text.toString() == IME_SENTINEL || text.isEmpty())
-                                ) {
-                                    sendQuickTapKey(0x0E, false)
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-
-                            addTextChangedListener(object : TextWatcher {
-                                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                                override fun afterTextChanged(s: Editable?) {
-                                    if (suppressWatcher) return
-                                    val nowText = s?.toString().orEmpty()
-                                    if (!curLiveMode) {
-                                        draftText = nowText
-                                        return
-                                    }
-                                    val diff = computeImeTextDiff(lastLiveSnapshot, nowText)
-                                    if (curEnabled) {
-                                        repeat(diff.backspaces) {
-                                            curOnHidKey(0x0E, false, true)
-                                            curOnHidKey(0x0E, false, false)
-                                        }
-                                        if (diff.insertText.isNotEmpty()) {
-                                            curOnInputText(diff.insertText)
-                                            releaseOneShotModifiers()
-                                        }
-                                    }
-                                    val needSentinelReset = !nowText.startsWith(IME_SENTINEL) ||
-                                        (nowText.length > 36 && nowText.endsWith(' '))
-                                    if (needSentinelReset) {
-                                        val keptTail = if (!nowText.startsWith(IME_SENTINEL)) {
-                                            IME_SENTINEL + nowText
-                                        } else {
-                                            IME_SENTINEL
-                                        }
-                                        suppressWatcher = true
-                                        lastLiveSnapshot = keptTail
-                                        setText(keptTail)
-                                        setSelection(keptTail.length)
-                                        suppressWatcher = false
-                                    } else {
-                                        lastLiveSnapshot = nowText
-                                    }
-                                }
-                            })
-
-                            editTextRef = this
-                            resetEditFieldForMode(this, curLiveMode)
-                            post {
-                                requestFocus()
-                                val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
-                            }
-                        }
-                    },
-                    update = { et ->
-                        et.hint = if (liveMode) {
-                            "TYPE OR SWIPE (STREAMS LIVE TO PC)..."
-                        } else {
-                            "COMPOSE MESSAGE, TAP SEND..."
-                        }
-                        et.inputType = if (liveMode) {
-                            InputType.TYPE_CLASS_TEXT
-                        } else {
-                            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
-                        }
-                    }
-                )
-            }
-
-            if (!liveMode) {
-                InputChipButton(
-                    label = "SEND ↵",
-                    accent = InputOledPalette.Cyan,
-                    border = InputOledPalette.CyanBorder,
-                    surface = InputOledPalette.CyanSurface,
-                    onClick = {
-                        val toSend = draftText
-                        if (toSend.isNotEmpty() && curEnabled) {
-                            view.performNectAdaConfirmHaptic()
-                            curOnInputText(toSend)
-                            releaseOneShotModifiers()
-                        } else {
-                            view.performNectAdaTapHaptic()
-                        }
-                        editTextRef?.let { resetEditFieldForMode(it, false) }
-                    }
-                )
-            }
-
-            InputChipButton(
-                label = "HIDE IME",
-                accent = InputOledPalette.InkPrimary,
-                border = InputOledPalette.BorderPressed,
-                surface = InputOledPalette.Canvas,
-                onClick = onClose
-            )
-        }
     }
 }
 
@@ -1277,28 +1019,17 @@ private fun InputTuningStrip(
             label = "HZ:${config.touchpadHz.label}",
             accent = if (config.touchpadHz != TouchpadHzMode.HZ_60) InputOledPalette.Cyan else InputOledPalette.InkStrong,
             border = if (config.touchpadHz != TouchpadHzMode.HZ_60) InputOledPalette.CyanBorder else InputOledPalette.GoldBorder,
-            surface = InputOledPalette.Canvas,
+            surface = InputOledPalette.CardSurface,
             onClick = {
                 view.performNectAdaTapHaptic()
                 onUpdateConfig(config.copy(touchpadHz = config.touchpadHz.next()))
             }
         )
         InputChipButton(
-            label = if (config.modifierHoldOnly) "MOD:HOLD" else "MOD:TOGGLE",
-            accent = if (config.modifierHoldOnly) InputOledPalette.LiveGreen else InputOledPalette.Amber,
-            border = if (config.modifierHoldOnly) InputOledPalette.LiveBorder else InputOledPalette.AmberBorder,
-            surface = InputOledPalette.Canvas,
-            onClick = {
-                view.performNectAdaTapHaptic()
-                onUpdateConfig(config.copy(modifierHoldOnly = !config.modifierHoldOnly))
-            }
-        )
-
-        InputChipButton(
             label = String.format(Locale.US, "SPD %.2fx", config.pointerSpeed),
             accent = InputOledPalette.InkStrong,
             border = InputOledPalette.GoldBorder,
-            surface = InputOledPalette.Canvas,
+            surface = InputOledPalette.CardSurface,
             onClick = {
                 view.performNectAdaTapHaptic()
                 onUpdateConfig(config.copy(pointerSpeed = nextPreset(config.pointerSpeed, speedPresets)))
@@ -1308,7 +1039,7 @@ private fun InputTuningStrip(
             label = String.format(Locale.US, "SCR %.1fx", config.scrollSpeed),
             accent = InputOledPalette.InkStrong,
             border = InputOledPalette.GoldBorder,
-            surface = InputOledPalette.Canvas,
+            surface = InputOledPalette.CardSurface,
             onClick = {
                 view.performNectAdaTapHaptic()
                 onUpdateConfig(config.copy(scrollSpeed = nextPreset(config.scrollSpeed, scrollPresets)))
@@ -1318,7 +1049,7 @@ private fun InputTuningStrip(
             label = if (config.naturalScroll) "NAT:ON" else "NAT:OFF",
             accent = if (config.naturalScroll) InputOledPalette.Cyan else InputOledPalette.InkPrimary,
             border = if (config.naturalScroll) InputOledPalette.CyanBorder else InputOledPalette.Border,
-            surface = InputOledPalette.Canvas,
+            surface = InputOledPalette.CardSurface,
             onClick = {
                 view.performNectAdaTapHaptic()
                 onUpdateConfig(config.copy(naturalScroll = !config.naturalScroll))
@@ -1328,7 +1059,7 @@ private fun InputTuningStrip(
             label = if (config.tapToClick) "TAP:ON" else "TAP:OFF",
             accent = if (config.tapToClick) InputOledPalette.LiveGreen else InputOledPalette.InkPrimary,
             border = if (config.tapToClick) InputOledPalette.LiveBorder else InputOledPalette.Border,
-            surface = InputOledPalette.Canvas,
+            surface = InputOledPalette.CardSurface,
             onClick = {
                 view.performNectAdaTapHaptic()
                 onUpdateConfig(config.copy(tapToClick = !config.tapToClick))
@@ -1338,7 +1069,7 @@ private fun InputTuningStrip(
             label = if (config.pointerAccel) "ACCEL:ON" else "ACCEL:OFF",
             accent = if (config.pointerAccel) InputOledPalette.LiveGreen else InputOledPalette.InkPrimary,
             border = if (config.pointerAccel) InputOledPalette.LiveBorder else InputOledPalette.Border,
-            surface = InputOledPalette.Canvas,
+            surface = InputOledPalette.CardSurface,
             onClick = {
                 view.performNectAdaTapHaptic()
                 onUpdateConfig(config.copy(pointerAccel = !config.pointerAccel))
@@ -1358,8 +1089,8 @@ private fun InputLayoutEditBanner(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, InputOledPalette.GoldBorder)
-            .background(InputOledPalette.GoldSurface)
+            .border(1.dp, InputOledPalette.YellowBorder)
+            .background(InputOledPalette.YellowSurface)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -1375,7 +1106,7 @@ private fun InputLayoutEditBanner(
                 } else {
                     "RESTORE:"
                 },
-                color = InputOledPalette.Gold,
+                color = InputOledPalette.Yellow,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 8.5.sp,
@@ -1386,8 +1117,8 @@ private fun InputLayoutEditBanner(
             layout.hiddenSections.forEach { hidden ->
                 Box(
                     modifier = Modifier
-                        .border(1.dp, InputOledPalette.GoldBorder)
-                        .background(InputOledPalette.Canvas)
+                        .border(1.dp, InputOledPalette.YellowBorder)
+                        .background(InputOledPalette.CardSurface)
                         .clickable { onRestoreSection(hidden) }
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
@@ -1408,16 +1139,16 @@ private fun InputLayoutEditBanner(
             if (layout.hiddenSections.isEmpty()) {
                 InputChipButton(
                     label = if (layout.splitOrientation == InputSplitOrientation.SIDE_BY_SIDE) "SIDE" else "STACK",
-                    accent = InputOledPalette.Gold,
-                    border = InputOledPalette.GoldBorder,
-                    surface = InputOledPalette.Canvas,
+                    accent = InputOledPalette.Yellow,
+                    border = InputOledPalette.YellowBorder,
+                    surface = InputOledPalette.CardSurface,
                     onClick = onToggleOrientation
                 )
                 InputChipButton(
                     label = "SWAP",
                     accent = InputOledPalette.InkStrong,
                     border = InputOledPalette.BorderPressed,
-                    surface = InputOledPalette.Canvas,
+                    surface = InputOledPalette.CardSurface,
                     onClick = onSwap
                 )
             }
@@ -1425,7 +1156,7 @@ private fun InputLayoutEditBanner(
                 label = "RESET",
                 accent = InputOledPalette.InkPrimary,
                 border = InputOledPalette.BorderPressed,
-                surface = InputOledPalette.Canvas,
+                surface = InputOledPalette.CardSurface,
                 onClick = onReset
             )
         }
@@ -1470,12 +1201,12 @@ private fun InputMalleableSlot(
             val frameColor = when {
                 isDragging -> InputOledPalette.Gold
                 isDropTarget -> InputOledPalette.LiveGreen
-                else -> InputOledPalette.Amber
+                else -> InputOledPalette.Yellow
             }
             val overlayTint = when {
-                isDragging -> Color(0x55141106)
-                isDropTarget -> Color(0x5507140A)
-                else -> Color(0x44000000)
+                isDragging -> InputOledPalette.GoldSurface.copy(alpha = 0.45f)
+                isDropTarget -> InputOledPalette.LiveSurface.copy(alpha = 0.45f)
+                else -> InputOledPalette.Canvas.copy(alpha = 0.36f)
             }
             Box(
                 modifier = Modifier
@@ -1498,7 +1229,7 @@ private fun InputMalleableSlot(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter)
-                        .background(Color(0xD9000000))
+                        .background(InputOledPalette.Canvas.copy(alpha = 0.88f))
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
@@ -1516,7 +1247,7 @@ private fun InputMalleableSlot(
                         Box(
                             modifier = Modifier
                                 .border(1.dp, InputOledPalette.BorderPressed)
-                                .background(InputOledPalette.Canvas)
+                                .background(InputOledPalette.CardSurface)
                                 .clickable(onClick = onHide)
                                 .padding(horizontal = 6.dp, vertical = 1.dp)
                         ) {
@@ -1570,13 +1301,13 @@ private fun InputResizeSashVertical(
         )
         Box(
             modifier = Modifier
-                .background(InputOledPalette.Canvas)
-                .border(1.dp, if (active) InputOledPalette.Gold else InputOledPalette.Amber)
+                .background(InputOledPalette.CardSurface)
+                .border(1.dp, if (active) InputOledPalette.Gold else InputOledPalette.Yellow)
                 .padding(horizontal = 2.dp, vertical = 8.dp)
         ) {
             Text(
                 text = if (active) "$pct" else "┃",
-                color = if (active) InputOledPalette.Gold else InputOledPalette.Amber,
+                color = if (active) InputOledPalette.Gold else InputOledPalette.Yellow,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 8.sp
@@ -1597,7 +1328,7 @@ private fun InputResizeSashHorizontal(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(20.dp)
+            .height(22.dp)
             .pointerInput(Unit) {
                 detectVerticalDragGestures(
                     onDragStart = { active = true },
@@ -1619,13 +1350,13 @@ private fun InputResizeSashHorizontal(
         )
         Box(
             modifier = Modifier
-                .background(InputOledPalette.Canvas)
-                .border(1.dp, if (active) InputOledPalette.Gold else InputOledPalette.Amber)
+                .background(InputOledPalette.CardSurface)
+                .border(1.dp, if (active) InputOledPalette.Gold else InputOledPalette.Yellow)
                 .padding(horizontal = 10.dp, vertical = 1.dp)
         ) {
             Text(
                 text = if (active) "${pct}% / ${100 - pct}%" else "━━━",
-                color = if (active) InputOledPalette.Gold else InputOledPalette.Amber,
+                color = if (active) InputOledPalette.Gold else InputOledPalette.Yellow,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 fontSize = 8.sp,

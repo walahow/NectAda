@@ -889,8 +889,10 @@ sealed interface ControlMessage {
         @SerialName("media_title") val mediaTitle: String? = null,
         @SerialName("media_artist") val mediaArtist: String? = null,
         @SerialName("media_playing") val mediaPlaying: Boolean = false,
+        @SerialName("media_thumbnail_b64") val mediaThumbnailB64: String? = null,
         @SerialName("clipboard_kind") val clipboardKind: ClipboardKind = ClipboardKind.EMPTY,
-        @SerialName("clipboard_preview") val clipboardPreview: String? = null
+        @SerialName("clipboard_preview") val clipboardPreview: String? = null,
+        @SerialName("clipboard_image_b64") val clipboardImageB64: String? = null
     ) : ControlMessage
 
     @Serializable

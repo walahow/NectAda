@@ -11,6 +11,24 @@ use serde::{Deserialize, Serialize};
 
 const MAX_CLIPBOARD_PREVIEW_CHARS: usize = 140;
 const MAX_MEDIA_TEXT_CHARS: usize = 84;
+#[cfg(windows)]
+const SMTC_THUMB_MAX_W: u32 = 160;
+#[cfg(windows)]
+const SMTC_THUMB_MAX_H: u32 = 160;
+#[cfg(windows)]
+const SMTC_THUMB_MAX_JPEG_BYTES: usize = 24 * 1024;
+#[cfg(windows)]
+const MAX_SMTC_THUMBNAIL_RAW_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(windows)]
+const CLIPBOARD_IMG_MAX_W: u32 = 360;
+#[cfg(windows)]
+const CLIPBOARD_IMG_MAX_H: u32 = 220;
+#[cfg(windows)]
+const CLIPBOARD_IMG_MAX_JPEG_BYTES: usize = 44 * 1024;
+#[cfg(windows)]
+const MAX_CLIPBOARD_PNG_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(windows)]
+const MAX_CLIPBOARD_DIB_BYTES: usize = 32 * 1024 * 1024;
 pub const GITHUB_RELEASES_FALLBACK_URL: &str = "https://github.com/walahow/NectAda/releases";
 
 /// Result of checking GitHub Releases API for a newer NectAda desktop release.
@@ -112,6 +130,7 @@ pub struct MediaSnapshot {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub playing: bool,
+    pub thumbnail_b64: Option<String>,
 }
 
 /// Snapshot of current Windows clipboard content (sanitized & privacy-filtered).
@@ -119,6 +138,7 @@ pub struct MediaSnapshot {
 pub struct ClipboardSnapshot {
     pub kind: ClipboardKind,
     pub preview: Option<String>,
+    pub image_b64: Option<String>,
 }
 
 /// Sanitize arbitrary clipboard text into a compact single-line preview capped at `max_chars`.
@@ -230,6 +250,25 @@ impl ClipboardWatcher {
         self.last_snapshot = ClipboardSnapshot::default();
     }
 
+    /// Returns `true` if the Windows clipboard sequence number has changed since the last read.
+    /// Zero-lock fast check suitable for deciding whether to dispatch a blocking clipboard read.
+    pub fn needs_refresh(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+            !self.initialized || unsafe { GetClipboardSequenceNumber() } != self.last_seq
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Returns the last cached clipboard snapshot without touching Win32 clipboard APIs.
+    pub fn cached(&self) -> ClipboardSnapshot {
+        self.last_snapshot.clone()
+    }
+
     /// Returns the current clipboard snapshot, only opening the Windows clipboard when
     /// `GetClipboardSequenceNumber()` changes since the last successful read.
     pub fn poll(&mut self) -> ClipboardSnapshot {
@@ -257,6 +296,177 @@ impl ClipboardWatcher {
             self.last_snapshot = snap;
         }
         self.last_snapshot.clone()
+    }
+}
+
+/// Track identity key used by [`MediaWatcher`] to cache SMTC thumbnails across polls.
+type MediaTrackKey = (Option<String>, Option<String>, Option<String>);
+
+/// Stateful Windows SMTC media watcher that caches the scaled JPEG thumbnail per
+/// `(source, title, artist)` track so artwork is only decoded on track change (plus at most
+/// one retry if a player populates artwork asynchronously after changing the track title).
+#[derive(Default)]
+pub struct MediaWatcher {
+    last_track_key: Option<MediaTrackKey>,
+    cached_thumbnail_b64: Option<String>,
+    missing_attempts: u8,
+}
+
+impl MediaWatcher {
+    pub fn reset(&mut self) {
+        self.last_track_key = None;
+        self.cached_thumbnail_b64 = None;
+        self.missing_attempts = 0;
+    }
+
+    /// Poll Windows SMTC Now Playing state, reusing the cached JPEG thumbnail for unchanged tracks.
+    pub fn poll(&mut self) -> MediaSnapshot {
+        #[cfg(windows)]
+        {
+            self.poll_windows()
+        }
+        #[cfg(not(windows))]
+        {
+            MediaSnapshot::default()
+        }
+    }
+
+    fn resolve_thumbnail_with<F>(&mut self, key: MediaTrackKey, fetch: F) -> Option<String>
+    where
+        F: FnOnce() -> Option<String>,
+    {
+        if key.0.is_none() && key.1.is_none() && key.2.is_none() {
+            self.reset();
+            return None;
+        }
+
+        if self.last_track_key.as_ref() != Some(&key) {
+            self.last_track_key = Some(key);
+            self.cached_thumbnail_b64 = fetch();
+            self.missing_attempts = if self.cached_thumbnail_b64.is_some() { 0 } else { 1 };
+            return self.cached_thumbnail_b64.clone();
+        }
+
+        if self.cached_thumbnail_b64.is_none() && self.missing_attempts < 2 {
+            self.cached_thumbnail_b64 = fetch();
+            self.missing_attempts = 2;
+        }
+        self.cached_thumbnail_b64.clone()
+    }
+
+    #[cfg(windows)]
+    fn poll_windows(&mut self) -> MediaSnapshot {
+        match read_smtc_snapshot_windows(Some(self)) {
+            Some(snap) => snap,
+            None => {
+                self.reset();
+                MediaSnapshot::default()
+            }
+        }
+    }
+}
+
+/// Compute aspect-ratio-preserving target dimensions fitting inside `(max_w, max_h)`
+/// without ever upscaling.
+pub(crate) fn fit_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return (0, 0);
+    }
+    if src_w <= max_w && src_h <= max_h {
+        return (src_w, src_h);
+    }
+    let scale_w = max_w as f64 / src_w as f64;
+    let scale_h = max_h as f64 / src_h as f64;
+    let scale = scale_w.min(scale_h);
+    let dst_w = ((src_w as f64 * scale).round() as u32).clamp(1, max_w);
+    let dst_h = ((src_h as f64 * scale).round() as u32).clamp(1, max_h);
+    (dst_w, dst_h)
+}
+
+/// Prepend a valid 14-byte `BITMAPFILEHEADER` to raw Windows `CF_DIB` bytes so WIC can decode it.
+pub(crate) fn build_bmp_from_cf_dib(dib: &[u8]) -> Option<Vec<u8>> {
+    const BMP_FILE_HEADER_LEN: usize = 14;
+    const BI_BITFIELDS: u32 = 3;
+    const BI_ALPHABITFIELDS: u32 = 6;
+
+    if dib.len() < 12 {
+        return None;
+    }
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    if header_size < 12 || header_size > dib.len() {
+        return None;
+    }
+
+    let extra_bytes = if header_size == 12 {
+        // BITMAPCOREHEADER
+        let bit_count = u16::from_le_bytes([dib[10], dib[11]]);
+        if bit_count <= 8 {
+            (1usize << bit_count).checked_mul(3)?
+        } else {
+            0
+        }
+    } else if header_size >= 40 {
+        // BITMAPINFOHEADER / BITMAPV4HEADER / BITMAPV5HEADER
+        let bit_count = u16::from_le_bytes([dib[14], dib[15]]);
+        let compression = u32::from_le_bytes([dib[16], dib[17], dib[18], dib[19]]);
+        let clr_used = u32::from_le_bytes([dib[32], dib[33], dib[34], dib[35]]) as usize;
+
+        let masks_bytes = if header_size == 40 {
+            match compression {
+                BI_BITFIELDS => 12usize,
+                BI_ALPHABITFIELDS => 16usize,
+                _ => 0usize,
+            }
+        } else {
+            0usize
+        };
+        let palette_entries = if clr_used > 0 {
+            clr_used
+        } else if bit_count <= 8 {
+            1usize << bit_count
+        } else {
+            0usize
+        };
+        let palette_bytes = palette_entries.checked_mul(4)?;
+        masks_bytes.checked_add(palette_bytes)?
+    } else {
+        return None;
+    };
+
+    let bf_off_bits = BMP_FILE_HEADER_LEN
+        .checked_add(header_size)?
+        .checked_add(extra_bytes)?;
+    let bf_size = BMP_FILE_HEADER_LEN.checked_add(dib.len())?;
+    if bf_off_bits > bf_size || bf_size > u32::MAX as usize {
+        return None;
+    }
+
+    let mut bmp = Vec::with_capacity(bf_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(bf_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(bf_off_bits as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
+/// Decode arbitrary PNG/JPEG/BMP/etc. image bytes via Windows WIC, proportionally downscale
+/// into `(max_w, max_h)` without upscaling, encode to JPEG bounded by `max_jpeg_bytes`, and
+/// return standard Base64. Never panics; returns `None` on any error.
+pub fn encode_image_bytes_to_jpeg_b64(
+    raw: &[u8],
+    max_w: u32,
+    max_h: u32,
+    max_jpeg_bytes: usize,
+) -> Option<String> {
+    #[cfg(windows)]
+    {
+        encode_image_bytes_to_jpeg_b64_windows(raw, max_w, max_h, max_jpeg_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (raw, max_w, max_h, max_jpeg_bytes);
+        None
     }
 }
 
@@ -294,14 +504,7 @@ pub fn execute_stratagem_sequence(sequence: &[StratagemDir], use_arrows: bool) {
 /// Read current Windows SMTC media metadata (prioritizing any currently-playing session across
 /// Spotify, Chrome/Edge/Firefox YouTube & YouTube Music, and other media apps).
 pub fn read_media_snapshot() -> MediaSnapshot {
-    #[cfg(windows)]
-    {
-        read_smtc_snapshot_windows().unwrap_or_default()
-    }
-    #[cfg(not(windows))]
-    {
-        MediaSnapshot::default()
-    }
+    MediaWatcher::default().poll()
 }
 
 /// Normalize a semantic version string by trimming whitespace and stripping a leading `v`/`V`.
@@ -931,7 +1134,289 @@ fn select_best_smtc_session(
 }
 
 #[cfg(windows)]
-fn read_smtc_snapshot_windows() -> Option<MediaSnapshot> {
+fn create_wic_factory() -> Option<windows::Win32::Graphics::Imaging::IWICImagingFactory> {
+    use windows::Win32::Graphics::Imaging::CLSID_WICImagingFactory;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+    ensure_com_mta();
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() }
+}
+
+#[cfg(windows)]
+fn encode_wic_source_once(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    source: &windows::Win32::Graphics::Imaging::IWICBitmapSource,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    quality: f32,
+) -> Option<Vec<u8>> {
+    use windows::core::{Interface, PWSTR, VARIANT};
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::Graphics::Imaging::{
+        GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, IWICBitmapSource,
+        WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeMedianCut,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{
+        CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2,
+    };
+    use windows::Win32::System::Com::{STREAM_SEEK_CUR, STREAM_SEEK_SET};
+
+    const MAX_ENCODED_STREAM_BYTES: usize = 4 * 1024 * 1024;
+
+    unsafe {
+        let scaled: IWICBitmapSource = if dst_w < src_w || dst_h < src_h {
+            let scaler = factory.CreateBitmapScaler().ok()?;
+            scaler
+                .Initialize(source, dst_w, dst_h, WICBitmapInterpolationModeFant)
+                .ok()?;
+            scaler.cast().ok()?
+        } else {
+            source.clone()
+        };
+
+        // Convert to 24bpp BGR for universal JPEG compatibility (handles 32bpp RGBA/BGRA,
+        // indexed PNG/BMP palettes, grayscale, etc.), falling back to `scaled` if conversion fails.
+        let write_source: IWICBitmapSource = factory
+            .CreateFormatConverter()
+            .ok()
+            .and_then(|conv| {
+                conv.Initialize(
+                    &scaled,
+                    &GUID_WICPixelFormat24bppBGR,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeMedianCut,
+                )
+                .ok()?;
+                conv.cast().ok()
+            })
+            .unwrap_or(scaled);
+
+        // `fDeleteOnRelease = true` frees the backing HGLOBAL automatically when `mem_stream` drops.
+        let mem_stream = CreateStreamOnHGlobal(HGLOBAL::default(), true).ok()?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+            .ok()?;
+        encoder
+            .Initialize(&mem_stream, WICBitmapEncoderNoCache)
+            .ok()?;
+
+        let mut frame_encode = None;
+        let mut prop_bag: Option<IPropertyBag2> = None;
+        encoder
+            .CreateNewFrame(&mut frame_encode, &mut prop_bag)
+            .ok()?;
+        let frame_encode = frame_encode?;
+
+        let bag_for_init = if let Some(ref bag) = prop_bag {
+            let mut prop_name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+            let prop = PROPBAG2 {
+                pstrName: PWSTR(prop_name.as_mut_ptr()),
+                ..Default::default()
+            };
+            let var = VARIANT::from(quality.clamp(0.1, 1.0));
+            if bag.Write(1, &prop, &var).is_ok() {
+                Some(bag)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        frame_encode.Initialize(bag_for_init).ok()?;
+        frame_encode.SetSize(dst_w, dst_h).ok()?;
+
+        let mut pixel_fmt = GUID_WICPixelFormat24bppBGR;
+        let _ = frame_encode.SetPixelFormat(&mut pixel_fmt);
+        frame_encode
+            .WriteSource(&write_source, std::ptr::null())
+            .ok()?;
+        frame_encode.Commit().ok()?;
+        encoder.Commit().ok()?;
+
+        let mut end_pos = 0u64;
+        mem_stream
+            .Seek(0, STREAM_SEEK_CUR, Some(&mut end_pos))
+            .ok()?;
+        let exact_len = usize::try_from(end_pos).ok()?;
+        if exact_len == 0 || exact_len > MAX_ENCODED_STREAM_BYTES {
+            return None;
+        }
+        mem_stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+
+        let mut jpeg = vec![0u8; exact_len];
+        let mut total_read = 0usize;
+        while total_read < exact_len {
+            let mut read_now = 0u32;
+            let hr = mem_stream.Read(
+                jpeg[total_read..].as_mut_ptr().cast(),
+                (exact_len - total_read) as u32,
+                Some(&mut read_now),
+            );
+            if hr.is_err() || read_now == 0 {
+                break;
+            }
+            total_read += read_now as usize;
+        }
+        jpeg.truncate(total_read);
+        if jpeg.len() >= 2 && jpeg[0] == 0xFF && jpeg[1] == 0xD8 {
+            Some(jpeg)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn encode_wic_source_to_jpeg_b64(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
+    source: &windows::Win32::Graphics::Imaging::IWICBitmapSource,
+    max_w: u32,
+    max_h: u32,
+    max_jpeg_bytes: usize,
+) -> Option<String> {
+    use base64::Engine as _;
+
+    if max_w == 0 || max_h == 0 || max_jpeg_bytes == 0 {
+        return None;
+    }
+    let mut src_w = 0u32;
+    let mut src_h = 0u32;
+    unsafe {
+        source.GetSize(&mut src_w, &mut src_h).ok()?;
+    }
+    let (base_w, base_h) = fit_dimensions(src_w, src_h, max_w, max_h);
+    if base_w == 0 || base_h == 0 {
+        return None;
+    }
+
+    let attempts = [
+        (base_w, base_h, 0.78f32),
+        ((base_w / 2).max(1), (base_h / 2).max(1), 0.72f32),
+        ((base_w / 4).max(1), (base_h / 4).max(1), 0.62f32),
+    ];
+
+    for (idx, &(w, h, quality)) in attempts.iter().enumerate() {
+        if idx > 0 && w == attempts[idx - 1].0 && h == attempts[idx - 1].1 {
+            // Still try lower quality if dimensions hit 1x1, skip only exact duplicate.
+            if (quality - attempts[idx - 1].2).abs() < f32::EPSILON {
+                continue;
+            }
+        }
+        if let Some(jpeg) = encode_wic_source_once(factory, source, src_w, src_h, w, h, quality) {
+            if jpeg.len() <= max_jpeg_bytes {
+                return Some(base64::engine::general_purpose::STANDARD.encode(jpeg));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn encode_image_bytes_to_jpeg_b64_windows(
+    raw: &[u8],
+    max_w: u32,
+    max_h: u32,
+    max_jpeg_bytes: usize,
+) -> Option<String> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Imaging::{IWICBitmapSource, WICDecodeMetadataCacheOnLoad};
+
+    if raw.is_empty() || raw.len() > u32::MAX as usize {
+        return None;
+    }
+    let factory = create_wic_factory()?;
+    unsafe {
+        let wic_stream = factory.CreateStream().ok()?;
+        wic_stream.InitializeFromMemory(raw).ok()?;
+        let decoder = factory
+            .CreateDecoderFromStream(&wic_stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let source: IWICBitmapSource = frame.cast().ok()?;
+        encode_wic_source_to_jpeg_b64(&factory, &source, max_w, max_h, max_jpeg_bytes)
+    }
+}
+
+#[cfg(windows)]
+fn encode_hbitmap_to_jpeg_b64(
+    hbitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    max_w: u32,
+    max_h: u32,
+    max_jpeg_bytes: usize,
+) -> Option<String> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Gdi::HPALETTE;
+    use windows::Win32::Graphics::Imaging::{IWICBitmapSource, WICBitmapIgnoreAlpha};
+
+    if hbitmap.0.is_null() {
+        return None;
+    }
+    let factory = create_wic_factory()?;
+    unsafe {
+        let bitmap = factory
+            .CreateBitmapFromHBITMAP(hbitmap, HPALETTE::default(), WICBitmapIgnoreAlpha)
+            .ok()?;
+        let source: IWICBitmapSource = bitmap.cast().ok()?;
+        encode_wic_source_to_jpeg_b64(&factory, &source, max_w, max_h, max_jpeg_bytes)
+    }
+}
+
+#[cfg(windows)]
+fn read_smtc_thumbnail_jpeg_b64(
+    props: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
+) -> Option<String> {
+    use windows::core::Interface;
+    use windows::Storage::Streams::{DataReader, IInputStream};
+
+    let thumb_ref = props.Thumbnail().ok()?;
+    let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
+    let size = stream.Size().ok()?;
+    if size == 0 || size > MAX_SMTC_THUMBNAIL_RAW_BYTES {
+        let _ = stream.Close();
+        return None;
+    }
+    let _ = stream.Seek(0);
+    let size_u32 = u32::try_from(size).ok()?;
+    let input_stream: IInputStream = stream.cast().ok()?;
+    let reader = DataReader::CreateDataReader(&input_stream).ok()?;
+
+    let mut buf = Vec::with_capacity(size_u32 as usize);
+    let mut remaining = size_u32;
+    while remaining > 0 {
+        let chunk_req = remaining.min(256 * 1024);
+        let loaded = match reader.LoadAsync(chunk_req).ok().and_then(|op| op.get().ok()) {
+            Some(n) if n > 0 => n,
+            _ => break,
+        };
+        let start = buf.len();
+        buf.resize(start + loaded as usize, 0);
+        if reader.ReadBytes(&mut buf[start..]).is_err() {
+            buf.truncate(start);
+            break;
+        }
+        remaining = remaining.saturating_sub(loaded);
+    }
+    let _ = reader.Close();
+    let _ = stream.Close();
+
+    if buf.is_empty() {
+        return None;
+    }
+    encode_image_bytes_to_jpeg_b64(
+        &buf,
+        SMTC_THUMB_MAX_W,
+        SMTC_THUMB_MAX_H,
+        SMTC_THUMB_MAX_JPEG_BYTES,
+    )
+}
+
+#[cfg(windows)]
+fn read_smtc_snapshot_windows(watcher: Option<&mut MediaWatcher>) -> Option<MediaSnapshot> {
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
@@ -955,16 +1440,15 @@ fn read_smtc_snapshot_windows() -> Option<MediaSnapshot> {
         .map(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
         .unwrap_or(false);
 
-    let (raw_title, raw_artist) = session
+    let props = session
         .TryGetMediaPropertiesAsync()
         .ok()
-        .and_then(|op| op.get().ok())
-        .map(|props| {
-            let title = props.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
-            let artist = props
-                .Artist()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default();
+        .and_then(|op| op.get().ok());
+    let (raw_title, raw_artist) = props
+        .as_ref()
+        .map(|p| {
+            let title = p.Title().map(|s| s.to_string_lossy()).unwrap_or_default();
+            let artist = p.Artist().map(|s| s.to_string_lossy()).unwrap_or_default();
             (title, artist)
         })
         .unwrap_or_default();
@@ -972,11 +1456,19 @@ fn read_smtc_snapshot_windows() -> Option<MediaSnapshot> {
     let (source, title) = normalize_media_source_and_title(&aumid, &raw_title);
     let artist = sanitize_preview_text(&raw_artist, MAX_MEDIA_TEXT_CHARS);
 
+    let track_key = (source.clone(), title.clone(), artist.clone());
+    let fetch_thumb = || props.as_ref().and_then(read_smtc_thumbnail_jpeg_b64);
+    let thumbnail_b64 = match watcher {
+        Some(w) => w.resolve_thumbnail_with(track_key, fetch_thumb),
+        None => fetch_thumb(),
+    };
+
     Some(MediaSnapshot {
         source,
         title,
         artist,
         playing,
+        thumbnail_b64,
     })
 }
 
@@ -1407,14 +1899,32 @@ impl Drop for ClipboardGuard {
 }
 
 #[cfg(windows)]
+struct GlobalLockGuard {
+    hglobal: windows::Win32::Foundation::HGLOBAL,
+    ptr: *const u8,
+}
+
+#[cfg(windows)]
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = windows::Win32::System::Memory::GlobalUnlock(self.hglobal);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 fn read_windows_clipboard_once() -> Option<ClipboardSnapshot> {
     use std::sync::OnceLock;
     use windows::core::w;
     use windows::Win32::Foundation::{HGLOBAL, HWND};
+    use windows::Win32::Graphics::Gdi::HBITMAP;
     use windows::Win32::System::DataExchange::{
         GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
     };
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize};
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
     const CF_BITMAP: u32 = 2;
@@ -1424,6 +1934,7 @@ fn read_windows_clipboard_once() -> Option<ClipboardSnapshot> {
 
     static FMT_EXCLUDE_MONITOR: OnceLock<u32> = OnceLock::new();
     static FMT_CAN_INCLUDE_HISTORY: OnceLock<u32> = OnceLock::new();
+    static FMT_PNG: OnceLock<u32> = OnceLock::new();
 
     let fmt_exclude = *FMT_EXCLUDE_MONITOR.get_or_init(|| unsafe {
         RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))
@@ -1431,32 +1942,38 @@ fn read_windows_clipboard_once() -> Option<ClipboardSnapshot> {
     let fmt_can_history = *FMT_CAN_INCLUDE_HISTORY.get_or_init(|| unsafe {
         RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"))
     });
+    let fmt_png = *FMT_PNG.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) });
 
     unsafe {
         if OpenClipboard(HWND::default()).is_err() {
             return None;
         }
-        let _guard = ClipboardGuard;
+        let guard = ClipboardGuard;
 
         // Honor password-manager privacy markers (Bitwarden, 1Password, KeePass, Windows Hello).
         if fmt_exclude != 0 && IsClipboardFormatAvailable(fmt_exclude).is_ok() {
             return Some(ClipboardSnapshot {
                 kind: ClipboardKind::Protected,
                 preview: Some("PROTECTED SECRET".to_string()),
+                image_b64: None,
             });
         }
         if fmt_can_history != 0 && IsClipboardFormatAvailable(fmt_can_history).is_ok() {
             if let Ok(handle) = GetClipboardData(fmt_can_history) {
                 let hglobal = HGLOBAL(handle.0);
-                let ptr = GlobalLock(hglobal);
-                if !ptr.is_null() {
-                    let allow = *(ptr as *const u32);
-                    let _ = GlobalUnlock(hglobal);
-                    if allow == 0 {
-                        return Some(ClipboardSnapshot {
-                            kind: ClipboardKind::Protected,
-                            preview: Some("PROTECTED SECRET".to_string()),
-                        });
+                let byte_len = GlobalSize(hglobal);
+                if byte_len >= std::mem::size_of::<u32>() {
+                    let ptr = GlobalLock(hglobal) as *const u8;
+                    if !ptr.is_null() {
+                        let _lock = GlobalLockGuard { hglobal, ptr };
+                        let allow = *(ptr as *const u32);
+                        if allow == 0 {
+                            return Some(ClipboardSnapshot {
+                                kind: ClipboardKind::Protected,
+                                preview: Some("PROTECTED SECRET".to_string()),
+                                image_b64: None,
+                            });
+                        }
                     }
                 }
             }
@@ -1467,18 +1984,21 @@ fn read_windows_clipboard_once() -> Option<ClipboardSnapshot> {
             if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
                 let hglobal = HGLOBAL(handle.0);
                 let byte_len = GlobalSize(hglobal);
-                let ptr = GlobalLock(hglobal);
+                let ptr = GlobalLock(hglobal) as *const u8;
                 if !ptr.is_null() {
-                    let max_u16 = (byte_len / 2).min(512);
-                    let slice = std::slice::from_raw_parts(ptr as *const u16, max_u16);
-                    let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                    let text = String::from_utf16_lossy(&slice[..nul_pos]);
-                    let _ = GlobalUnlock(hglobal);
+                    let text = {
+                        let _lock = GlobalLockGuard { hglobal, ptr };
+                        let max_u16 = (byte_len / 2).min(512);
+                        let slice = std::slice::from_raw_parts(ptr as *const u16, max_u16);
+                        let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                        String::from_utf16_lossy(&slice[..nul_pos])
+                    };
                     if let Some(preview) = sanitize_preview_text(&text, MAX_CLIPBOARD_PREVIEW_CHARS)
                     {
                         return Some(ClipboardSnapshot {
                             kind: ClipboardKind::Text,
                             preview: Some(preview),
+                            image_b64: None,
                         });
                     }
                 }
@@ -1501,16 +2021,89 @@ fn read_windows_clipboard_once() -> Option<ClipboardSnapshot> {
             return Some(ClipboardSnapshot {
                 kind: ClipboardKind::Files,
                 preview: Some(label),
+                image_b64: None,
             });
         }
 
-        // 3. Copied image
-        if IsClipboardFormatAvailable(CF_DIB).is_ok()
-            || IsClipboardFormatAvailable(CF_BITMAP).is_ok()
-        {
+        // 3. Copied image: prefer registered "PNG" format -> CF_BITMAP -> CF_DIB fallback.
+        let has_png = fmt_png != 0 && IsClipboardFormatAvailable(fmt_png).is_ok();
+        let has_bitmap = IsClipboardFormatAvailable(CF_BITMAP).is_ok();
+        let has_dib = IsClipboardFormatAvailable(CF_DIB).is_ok();
+        if has_png || has_bitmap || has_dib {
+            let mut png_bytes: Option<Vec<u8>> = None;
+            if has_png {
+                if let Ok(handle) = GetClipboardData(fmt_png) {
+                    let hglobal = HGLOBAL(handle.0);
+                    let byte_len = GlobalSize(hglobal);
+                    if byte_len > 0 && byte_len <= MAX_CLIPBOARD_PNG_BYTES {
+                        let ptr = GlobalLock(hglobal) as *const u8;
+                        if !ptr.is_null() {
+                            let _lock = GlobalLockGuard { hglobal, ptr };
+                            png_bytes = Some(std::slice::from_raw_parts(ptr, byte_len).to_vec());
+                        }
+                    }
+                }
+            }
+
+            let mut image_b64 = png_bytes.as_deref().and_then(|bytes| {
+                encode_image_bytes_to_jpeg_b64(
+                    bytes,
+                    CLIPBOARD_IMG_MAX_W,
+                    CLIPBOARD_IMG_MAX_H,
+                    CLIPBOARD_IMG_MAX_JPEG_BYTES,
+                )
+            });
+
+            if image_b64.is_none() && has_bitmap {
+                if let Ok(handle) = GetClipboardData(CF_BITMAP) {
+                    let hbitmap = HBITMAP(handle.0);
+                    if !hbitmap.0.is_null() {
+                        // Never DeleteObject: clipboard owns CF_BITMAP handles.
+                        image_b64 = encode_hbitmap_to_jpeg_b64(
+                            hbitmap,
+                            CLIPBOARD_IMG_MAX_W,
+                            CLIPBOARD_IMG_MAX_H,
+                            CLIPBOARD_IMG_MAX_JPEG_BYTES,
+                        );
+                    }
+                }
+            }
+
+            let mut dib_bytes: Option<Vec<u8>> = None;
+            if image_b64.is_none() && has_dib {
+                if let Ok(handle) = GetClipboardData(CF_DIB) {
+                    let hglobal = HGLOBAL(handle.0);
+                    let byte_len = GlobalSize(hglobal);
+                    if byte_len >= 12 && byte_len <= MAX_CLIPBOARD_DIB_BYTES {
+                        let ptr = GlobalLock(hglobal) as *const u8;
+                        if !ptr.is_null() {
+                            let _lock = GlobalLockGuard { hglobal, ptr };
+                            dib_bytes = Some(std::slice::from_raw_parts(ptr, byte_len).to_vec());
+                        }
+                    }
+                }
+            }
+
+            // Release the Windows clipboard lock before any fallback DIB -> BMP -> JPEG encode.
+            drop(guard);
+
+            if image_b64.is_none() {
+                if let Some(dib) = dib_bytes.as_deref() {
+                    if let Some(bmp) = build_bmp_from_cf_dib(dib) {
+                        image_b64 = encode_image_bytes_to_jpeg_b64(
+                            &bmp,
+                            CLIPBOARD_IMG_MAX_W,
+                            CLIPBOARD_IMG_MAX_H,
+                            CLIPBOARD_IMG_MAX_JPEG_BYTES,
+                        );
+                    }
+                }
+            }
+
             return Some(ClipboardSnapshot {
                 kind: ClipboardKind::Image,
                 preview: Some("IMAGE COPIED".to_string()),
+                image_b64,
             });
         }
 
@@ -1695,5 +2288,195 @@ mod tests {
 
         let same = parse_github_release_json("v0.3.0", body);
         assert!(!same.update_available);
+    }
+
+    #[test]
+    fn fit_dimensions_preserves_aspect_ratio_and_never_upscales() {
+        assert_eq!(fit_dimensions(0, 100, 160, 160), (0, 0));
+        assert_eq!(fit_dimensions(100, 80, 160, 160), (100, 80));
+        assert_eq!(fit_dimensions(1920, 1080, 360, 220), (360, 203));
+        assert_eq!(fit_dimensions(1000, 2000, 360, 220), (110, 220));
+        assert_eq!(fit_dimensions(640, 640, 160, 160), (160, 160));
+    }
+
+    #[test]
+    fn media_watcher_caches_thumbnail_and_retries_once_when_missing() {
+        let mut watcher = MediaWatcher::default();
+        let mut fetch_calls = 0usize;
+        let track_a = (
+            Some("SPOTIFY".to_string()),
+            Some("Midnight City".to_string()),
+            Some("M83".to_string()),
+        );
+        let track_b = (
+            Some("YOUTUBE".to_string()),
+            Some("Next Track".to_string()),
+            Some("Artist".to_string()),
+        );
+
+        // Initial track: thumbnail available immediately -> fetched once, cached on subsequent polls.
+        let t1 = watcher.resolve_thumbnail_with(track_a.clone(), || {
+            fetch_calls += 1;
+            Some("thumb_a".to_string())
+        });
+        assert_eq!(t1.as_deref(), Some("thumb_a"));
+        assert_eq!(fetch_calls, 1);
+
+        let t2 = watcher.resolve_thumbnail_with(track_a.clone(), || {
+            fetch_calls += 1;
+            Some("should_not_refetch".to_string())
+        });
+        assert_eq!(t2.as_deref(), Some("thumb_a"));
+        assert_eq!(fetch_calls, 1);
+
+        // Track changes to B, initially missing artwork -> allowed 1 retry, then stops retrying.
+        let b1 = watcher.resolve_thumbnail_with(track_b.clone(), || {
+            fetch_calls += 1;
+            None
+        });
+        assert_eq!(b1, None);
+        assert_eq!(fetch_calls, 2);
+
+        let b2 = watcher.resolve_thumbnail_with(track_b.clone(), || {
+            fetch_calls += 1;
+            None
+        });
+        assert_eq!(b2, None);
+        assert_eq!(fetch_calls, 3);
+
+        let b3 = watcher.resolve_thumbnail_with(track_b.clone(), || {
+            fetch_calls += 1;
+            Some("late_thumb".to_string())
+        });
+        assert_eq!(b3, None);
+        assert_eq!(fetch_calls, 3, "must not re-fetch after 1 retry");
+
+        // Changing back to track A fetches again; if missing first then arrives on retry, caches it.
+        let a_miss = watcher.resolve_thumbnail_with(track_a.clone(), || {
+            fetch_calls += 1;
+            None
+        });
+        assert_eq!(a_miss, None);
+        assert_eq!(fetch_calls, 4);
+
+        let a_hit = watcher.resolve_thumbnail_with(track_a.clone(), || {
+            fetch_calls += 1;
+            Some("thumb_a_retry".to_string())
+        });
+        assert_eq!(a_hit.as_deref(), Some("thumb_a_retry"));
+        assert_eq!(fetch_calls, 5);
+
+        let a_cached = watcher.resolve_thumbnail_with(track_a, || {
+            fetch_calls += 1;
+            None
+        });
+        assert_eq!(a_cached.as_deref(), Some("thumb_a_retry"));
+        assert_eq!(fetch_calls, 5);
+    }
+
+    fn make_synthetic_24bpp_bmp(width: u32, height: u32) -> Vec<u8> {
+        let row_stride = (width as usize * 3).div_ceil(4) * 4;
+        let pixel_bytes = row_stride * height as usize;
+        let file_size = 14 + 40 + pixel_bytes;
+
+        let mut bmp = Vec::with_capacity(file_size);
+        // BITMAPFILEHEADER (14 bytes)
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&(54u32).to_le_bytes());
+
+        // BITMAPINFOHEADER (40 bytes)
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&(width as i32).to_le_bytes());
+        bmp.extend_from_slice(&(height as i32).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+        bmp.extend_from_slice(&2835i32.to_le_bytes());
+        bmp.extend_from_slice(&2835i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+
+        // Deterministic gradient + high-frequency texture pixels
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let b = ((x * 7 + y * 3) & 0xFF) as u8;
+                let g = ((x * 5 ^ y * 11) & 0xFF) as u8;
+                let r = ((x * 13 + y * 17) & 0xFF) as u8;
+                bmp.extend_from_slice(&[b, g, r]);
+            }
+            let pad = row_stride - width as usize * 3;
+            bmp.resize(bmp.len() + pad, 0);
+        }
+        bmp
+    }
+
+    #[test]
+    fn build_bmp_from_cf_dib_reconstructs_file_header_and_rejects_corrupt_input() {
+        let bmp = make_synthetic_24bpp_bmp(8, 6);
+        let dib = &bmp[14..];
+        let rebuilt = build_bmp_from_cf_dib(dib).expect("valid DIB should produce BMP");
+        assert_eq!(rebuilt, bmp);
+        assert!(build_bmp_from_cf_dib(&[]).is_none());
+        assert!(build_bmp_from_cf_dib(&[0u8; 8]).is_none());
+        assert!(build_bmp_from_cf_dib(&[99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wic_encode_image_bytes_and_hbitmap_produce_valid_base64_jpeg() {
+        use base64::Engine as _;
+        use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+
+        // 1. Small synthetic BMP -> valid base64 JPEG (SOI 0xFF 0xD8, EOI 0xFF 0xD9)
+        let small_bmp = make_synthetic_24bpp_bmp(64, 48);
+        let b64 = encode_image_bytes_to_jpeg_b64(&small_bmp, 160, 160, 24 * 1024)
+            .expect("WIC should encode synthetic BMP to base64 JPEG");
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(&b64)
+            .expect("valid base64");
+        assert!(jpeg.len() >= 4 && jpeg.len() <= 24 * 1024);
+        assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "must start with JPEG SOI");
+        assert_eq!(
+            &jpeg[jpeg.len() - 2..],
+            &[0xFF, 0xD9],
+            "must end with JPEG EOI"
+        );
+
+        // 2. Larger BMP -> downscaled & respects tight size cap via retry path
+        let large_bmp = make_synthetic_24bpp_bmp(480, 320);
+        let b64_scaled = encode_image_bytes_to_jpeg_b64(&large_bmp, 160, 160, 16 * 1024)
+            .expect("WIC should downscale and encode large BMP");
+        let jpeg_scaled = base64::engine::general_purpose::STANDARD
+            .decode(&b64_scaled)
+            .expect("valid base64");
+        assert!(jpeg_scaled.len() <= 16 * 1024);
+        assert_eq!(&jpeg_scaled[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpeg_scaled[jpeg_scaled.len() - 2..], &[0xFF, 0xD9]);
+
+        // 3. Reconstructed CF_DIB -> valid JPEG
+        let rebuilt = build_bmp_from_cf_dib(&small_bmp[14..]).unwrap();
+        assert!(encode_image_bytes_to_jpeg_b64(&rebuilt, 360, 220, 44 * 1024).is_some());
+
+        // 4. HBITMAP -> valid JPEG (and cleanly delete our test-owned HBITMAP)
+        let bgra: Vec<u8> = (0..(32 * 32 * 4)).map(|i| (i % 251) as u8).collect();
+        let hbmp = unsafe { CreateBitmap(32, 32, 1, 32, Some(bgra.as_ptr().cast())) };
+        assert!(!hbmp.0.is_null(), "CreateBitmap failed");
+        let b64_hbmp = encode_hbitmap_to_jpeg_b64(hbmp, 360, 220, 44 * 1024);
+        unsafe {
+            let _ = DeleteObject(hbmp);
+        }
+        let b64_hbmp = b64_hbmp.expect("WIC should encode HBITMAP to base64 JPEG");
+        let jpeg_hbmp = base64::engine::general_purpose::STANDARD
+            .decode(&b64_hbmp)
+            .expect("valid base64");
+        assert_eq!(&jpeg_hbmp[..2], &[0xFF, 0xD8]);
+        assert_eq!(&jpeg_hbmp[jpeg_hbmp.len() - 2..], &[0xFF, 0xD9]);
+
+        // 5. Invalid/empty inputs cleanly return None without panicking
+        assert!(encode_image_bytes_to_jpeg_b64(&[], 160, 160, 24 * 1024).is_none());
+        assert!(encode_image_bytes_to_jpeg_b64(b"not an image", 160, 160, 24 * 1024).is_none());
     }
 }

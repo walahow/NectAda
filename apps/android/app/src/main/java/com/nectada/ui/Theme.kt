@@ -14,31 +14,83 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * HYDE & PureScan architectural monochrome palette with sharp 0.dp drafting geometry.
+ * Eye-friendly HYDE architectural light palette with sharp 0.dp drafting geometry.
+ * Avoids harsh pure #FFFFFF / #000000 glare to minimize eye fatigue, and replaces
+ * harsh red error tones with brand yellow caution accents.
  */
 object NectAdaColors {
-    val AppCanvas = Color(0xFFF5F5F7)
-    val SurfaceWhite = Color(0xFFFFFFFF)
-    val SurfaceSubtle = Color(0xFFF4F4F5)
-    val InkPrimary = Color(0xFF18181B)
+    val AppCanvas = Color(0xFFF3F3F5)
+    val SurfaceWhite = Color(0xFFFAFAFB)
+    val SurfaceSubtle = Color(0xFFEFEFF2)
+
+    val InkPrimary = Color(0xFF1C1C21)
     val InkSecondary = Color(0xFF52525B)
     val InkMuted = Color(0xFF71717A)
+    val SoftOnDark = Color(0xFFF4F4F5)
+
     val BorderHairline = Color(0xFFD4D4D8)
+    val BorderOverflow = Color(0xFFA1A1AA)
+
     val EmeraldLive = Color(0xFF2EB846)
-    val EmeraldTint = Color(0xFFEBF9EE)
-    val EmeraldBorder = Color(0xFF86EFAC)
-    val AmberWarn = Color(0xFFD97706)
-    val AmberTint = Color(0xFFFEF3C7)
-    val RedAlert = Color(0xFFDC2626)
-    val RedTint = Color(0xFFFEE2E2)
-    val OledBlack = Color(0xFF000000)
+    val EmeraldDeep = Color(0xFF1F7A31)
+    val EmeraldTint = Color(0xFFEBF7EE)
+    val EmeraldBorder = Color(0xFF7AD68C)
+
+    val YellowWarn = Color(0xFFEAB308)
+    val YellowInk = Color(0xFF926008)
+    val YellowTint = Color(0xFFFEF9E3)
+    val YellowBorder = Color(0xFFE5B928)
+
+    val AmberWarn = YellowWarn
+    val AmberTint = YellowTint
+
+    val OledBlack = Color(0xFF0A0A0D)
+    val CharcoalButton = Color(0xFF1A1A1F)
+}
+
+/**
+ * Eye-friendly softened charcoal palette shared across OLED Dock & dark architectural screens.
+ */
+object DockDarkColors {
+    val Canvas = Color(0xFF0A0A0D)
+    val CardSurface = Color(0xFF111116)
+    val CardHeader = Color(0xFF16161D)
+    val SurfacePressed = Color(0xFF1C1C24)
+
+    val Border = Color(0xFF262630)
+    val BorderSubtle = Color(0xFF1D1D25)
+    val OverflowLine = Color(0xFF3E3E4C)
+
+    val InkStrong = Color(0xFFD4D4D8)
+    val InkPrimary = Color(0xFFA1A1AA)
+    val InkMuted = Color(0xFF636370)
+    val InkDim = Color(0xFF3E3E4A)
+
+    val LiveGreen = Color(0xFF2EB846)
+    val LiveGreenMuted = Color(0xFF239E3B)
+    val LiveBorder = Color(0xFF1E572A)
+    val LiveSurface = Color(0xFF0D1910)
+
+    val Yellow = Color(0xFFEAB308)
+    val YellowBorder = Color(0xFF634E14)
+    val YellowSurface = Color(0xFF1A1609)
+
+    val Gold = Color(0xFFC9B269)
+    val GoldBorder = Color(0xFF5A4E27)
+    val GoldSurface = Color(0xFF17140A)
+
+    val Cyan = Color(0xFF49ADC9)
+    val CyanBorder = Color(0xFF1F4B58)
+    val CyanSurface = Color(0xFF0A161A)
+
+    val OffDot = Color(0xFF32323C)
 }
 
 private val LightColors = lightColorScheme(
     primary = NectAdaColors.InkPrimary,
-    onPrimary = NectAdaColors.SurfaceWhite,
+    onPrimary = NectAdaColors.SoftOnDark,
     secondary = NectAdaColors.EmeraldLive,
-    onSecondary = NectAdaColors.SurfaceWhite,
+    onSecondary = NectAdaColors.SoftOnDark,
     background = NectAdaColors.AppCanvas,
     onBackground = NectAdaColors.InkPrimary,
     surface = NectAdaColors.SurfaceWhite,
@@ -46,8 +98,8 @@ private val LightColors = lightColorScheme(
     surfaceVariant = NectAdaColors.SurfaceSubtle,
     onSurfaceVariant = NectAdaColors.InkSecondary,
     outline = NectAdaColors.BorderHairline,
-    error = NectAdaColors.RedAlert,
-    onError = NectAdaColors.SurfaceWhite
+    error = NectAdaColors.YellowWarn,
+    onError = NectAdaColors.InkPrimary
 )
 
 private val SharpShapes = Shapes(
@@ -61,16 +113,16 @@ private val SharpShapes = Shapes(
 private val ArchitecturalTypography = Typography(
     headlineSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Bold,
-        fontSize = 20.sp,
-        letterSpacing = 1.6.sp,
+        fontWeight = FontWeight.Black,
+        fontSize = 22.sp,
+        letterSpacing = 1.8.sp,
         color = NectAdaColors.InkPrimary
     ),
     titleMedium = TextStyle(
-        fontFamily = FontFamily.Monospace,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 14.sp,
-        letterSpacing = 0.6.sp,
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.ExtraBold,
+        fontSize = 15.sp,
+        letterSpacing = 1.2.sp,
         color = NectAdaColors.InkPrimary
     ),
     bodyMedium = TextStyle(

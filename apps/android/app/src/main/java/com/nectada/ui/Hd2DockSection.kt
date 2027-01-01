@@ -8,6 +8,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -22,23 +26,31 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -48,31 +60,123 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.nectada.net.StratagemDir
 import com.nectada.service.LinkUiState
+import kotlinx.coroutines.delay
+
+private const val LCTRL_SCAN = 0x1D
+private const val LCTRL_EXTENDED = false
+private const val MAX_ARROW_TRAIL = 10
+
+enum class Hd2PuzzleStatus {
+    IDLE,
+    MATCHING,
+    ERROR,
+    COMPLETED
+}
+
+data class Hd2PuzzleProgress(
+    val targetId: String? = null,
+    val matchedCount: Int = 0,
+    val status: Hd2PuzzleStatus = Hd2PuzzleStatus.IDLE
+)
+
+/**
+ * Pure-Kotlin Helldivers 2 stratagem input puzzle tracker.
+ * Advances [currentMatched] when [input] matches the next expected arrow in [sequence],
+ * completes when the full sequence matches, or immediately resets to `0 to ERROR` on any
+ * mistyped arrow — matching Helldivers 2's authentic in-game stratagem puzzle behavior.
+ */
+fun advanceHd2Puzzle(
+    sequence: List<StratagemDir>,
+    currentMatched: Int,
+    input: StratagemDir
+): Pair<Int, Hd2PuzzleStatus> {
+    if (sequence.isEmpty()) return 0 to Hd2PuzzleStatus.IDLE
+    val idx = if (currentMatched in sequence.indices) currentMatched else 0
+    return if (sequence[idx] == input) {
+        val next = idx + 1
+        if (next >= sequence.size) {
+            sequence.size to Hd2PuzzleStatus.COMPLETED
+        } else {
+            next to Hd2PuzzleStatus.MATCHING
+        }
+    } else {
+        0 to Hd2PuzzleStatus.ERROR
+    }
+}
+
+/**
+ * Maps a [StratagemDir] to its US QWERTY Set-1 hardware scancode pair `(scan, extended)`,
+ * mirroring `stratagem_dir_scancode` in `crates/nectada-core/src/dock.rs`.
+ */
+fun hd2DirToScancode(dir: StratagemDir, useArrows: Boolean): Pair<Int, Boolean> =
+    if (useArrows) {
+        when (dir) {
+            StratagemDir.UP -> 0x48 to true
+            StratagemDir.DOWN -> 0x50 to true
+            StratagemDir.LEFT -> 0x4B to true
+            StratagemDir.RIGHT -> 0x4D to true
+        }
+    } else {
+        when (dir) {
+            StratagemDir.UP -> 0x11 to false    // W
+            StratagemDir.DOWN -> 0x1F to false  // S
+            StratagemDir.LEFT -> 0x1E to false  // A
+            StratagemDir.RIGHT -> 0x20 to false // D
+        }
+    }
+
+private fun StratagemDir.arrowGlyph(): String = when (this) {
+    StratagemDir.UP -> "↑"
+    StratagemDir.DOWN -> "↓"
+    StratagemDir.LEFT -> "←"
+    StratagemDir.RIGHT -> "→"
+}
+
+private fun StratagemDir.wasdGlyph(): String = when (this) {
+    StratagemDir.UP -> "W"
+    StratagemDir.DOWN -> "S"
+    StratagemDir.LEFT -> "A"
+    StratagemDir.RIGHT -> "D"
+}
 
 private object Hd2OledPalette {
-    val Canvas = Color(0xFF000000)
-    val Border = Color(0xFF222228)
-    val InkStrong = Color(0xFFD4D4D8)
-    val InkPrimary = Color(0xFFA1A1AA)
-    val InkMuted = Color(0xFF52525B)
+    val Canvas = DockDarkColors.Canvas
+    val CardSurface = DockDarkColors.CardSurface
+    val CardHeader = DockDarkColors.CardHeader
+    val SurfacePressed = DockDarkColors.SurfacePressed
+    val Border = DockDarkColors.Border
+    val OverflowLine = DockDarkColors.OverflowLine
+    val InkStrong = DockDarkColors.InkStrong
+    val InkPrimary = DockDarkColors.InkPrimary
+    val InkMuted = DockDarkColors.InkMuted
+    val InkDim = DockDarkColors.InkDim
 
-    // Authentic Helldivers 2 category tints, tuned for OLED burn-in safety
-    val Gold = Color(0xFFC9B269)
-    val GoldBorder = Color(0xFF5A4E27)
-    val GoldSurface = Color(0xFF141106)
+    // Eye-friendly softened Helldivers 2 accents harmonized with DockDarkColors
+    val Gold = DockDarkColors.Gold
+    val GoldBorder = DockDarkColors.GoldBorder
+    val GoldSurface = DockDarkColors.GoldSurface
 
-    val Red = Color(0xFFDC6455)
-    val RedBorder = Color(0xFF5B2B25)
-    val RedSurface = Color(0xFF160908)
+    val Yellow = DockDarkColors.Yellow
+    val YellowBorder = DockDarkColors.YellowBorder
+    val YellowSurface = DockDarkColors.YellowSurface
 
-    val Cyan = Color(0xFF49ADC9)
-    val CyanBorder = Color(0xFF1F4B58)
-    val CyanSurface = Color(0xFF061317)
+    val Strike = Color(0xFFD67164)
+    val StrikeBorder = Color(0xFF56302B)
+    val StrikeSurface = Color(0xFF1A1110)
 
-    val Green = Color(0xFF679552)
-    val GreenBorder = Color(0xFF2C4622)
-    val GreenSurface = Color(0xFF0A1407)
+    val Cyan = DockDarkColors.Cyan
+    val CyanBorder = DockDarkColors.CyanBorder
+    val CyanSurface = DockDarkColors.CyanSurface
+
+    val DefenseGreen = Color(0xFF6B9C57)
+    val DefenseBorder = Color(0xFF2F4A26)
+    val DefenseSurface = Color(0xFF10180E)
+
+    val LiveGreen = DockDarkColors.LiveGreen
+    val LiveBorder = DockDarkColors.LiveBorder
+    val LiveSurface = DockDarkColors.LiveSurface
 }
 
 private data class CategoryTheme(
@@ -84,9 +188,9 @@ private data class CategoryTheme(
 private fun categoryTheme(category: Hd2Category): CategoryTheme = when (category) {
     Hd2Category.MISSION -> CategoryTheme(Hd2OledPalette.Gold, Hd2OledPalette.GoldBorder, Hd2OledPalette.GoldSurface)
     Hd2Category.ORBITAL, Hd2Category.EAGLE, Hd2Category.BUZZARD ->
-        CategoryTheme(Hd2OledPalette.Red, Hd2OledPalette.RedBorder, Hd2OledPalette.RedSurface)
+        CategoryTheme(Hd2OledPalette.Strike, Hd2OledPalette.StrikeBorder, Hd2OledPalette.StrikeSurface)
     Hd2Category.SUPPORT -> CategoryTheme(Hd2OledPalette.Cyan, Hd2OledPalette.CyanBorder, Hd2OledPalette.CyanSurface)
-    Hd2Category.DEFENSIVE -> CategoryTheme(Hd2OledPalette.Green, Hd2OledPalette.GreenBorder, Hd2OledPalette.GreenSurface)
+    Hd2Category.DEFENSIVE -> CategoryTheme(Hd2OledPalette.DefenseGreen, Hd2OledPalette.DefenseBorder, Hd2OledPalette.DefenseSurface)
     Hd2Category.ALL -> CategoryTheme(Hd2OledPalette.Gold, Hd2OledPalette.GoldBorder, Hd2OledPalette.GoldSurface)
 }
 
@@ -141,14 +245,25 @@ internal fun Hd2StratagemDeckSection(
     topBar: @Composable () -> Unit,
     loadout: List<Hd2StratagemDef>,
     useArrows: Boolean,
+    manualPadMode: Boolean,
     activeStratagemId: String?,
     editing: Boolean,
-    onToggleInputMode: () -> Unit,
-    onOpenEditor: () -> Unit,
     onCloseEditor: () -> Unit,
     onSaveLoadoutIds: (List<String>) -> Unit,
-    onFireStratagem: (Hd2StratagemDef) -> Unit
+    onFireStratagem: (Hd2StratagemDef) -> Unit,
+    onHidKey: (scan: Int, extended: Boolean, pressed: Boolean) -> Unit,
+    onHidReleaseAll: () -> Unit,
+    onActivity: () -> Unit
 ) {
+    val curOnHidReleaseAll by rememberUpdatedState(onHidReleaseAll)
+
+    // Always release any held LCTRL / arrow keys when leaving manual pad mode or exiting HD2 dock.
+    DisposableEffect(manualPadMode) {
+        onDispose {
+            curOnHidReleaseAll()
+        }
+    }
+
     if (editing) {
         BackHandler(onBack = onCloseEditor)
         Hd2LoadoutEditorScreen(
@@ -164,73 +279,884 @@ internal fun Hd2StratagemDeckSection(
 
     Column(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         topBar()
 
-        // Sub-header: Keybind switch (WASD / ARROWS) + Customize Loadout button
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .border(1.dp, Hd2OledPalette.Border)
-                .background(Hd2OledPalette.Canvas)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(1.dp)
+        if (manualPadMode) {
+            Hd2ManualArrowPadSection(
+                linked = state.isLinked,
+                isLandscape = isLandscape,
+                loadout = loadout,
+                useArrows = useArrows,
+                onHidKey = onHidKey,
+                onActivity = onActivity,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        } else {
+            Hd2FlexibleStratagemGrid(
+                loadout = loadout,
+                isLandscape = isLandscape,
+                useArrows = useArrows,
+                enabled = state.isLinked && !busy,
+                activeStratagemId = activeStratagemId,
+                onFireStratagem = { strat ->
+                    onActivity()
+                    onFireStratagem(strat)
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun Hd2ManualArrowPadSection(
+    linked: Boolean,
+    isLandscape: Boolean,
+    loadout: List<Hd2StratagemDef>,
+    useArrows: Boolean,
+    onHidKey: (scan: Int, extended: Boolean, pressed: Boolean) -> Unit,
+    onActivity: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val view = LocalView.current
+    var progress by remember { mutableStateOf(Hd2PuzzleProgress()) }
+    var freePrefix by remember { mutableStateOf<List<StratagemDir>>(emptyList()) }
+    var autoMatchedId by remember { mutableStateOf<String?>(null) }
+    var recentTrail by remember { mutableStateOf<List<StratagemDir>>(emptyList()) }
+    var statusTick by remember { mutableIntStateOf(0) }
+    var lctrlHeld by remember { mutableStateOf(false) }
+
+    val pinnedStratagem = remember(loadout, progress.targetId) {
+        loadout.firstOrNull { it.id == progress.targetId }
+    }
+
+    LaunchedEffect(loadout) {
+        if (progress.targetId != null && loadout.none { it.id == progress.targetId }) {
+            progress = Hd2PuzzleProgress()
+        }
+    }
+
+    LaunchedEffect(linked) {
+        if (!linked) {
+            lctrlHeld = false
+            freePrefix = emptyList()
+        }
+    }
+
+    // Auto-clear COMPLETED (~900ms) or ERROR (~500ms) feedback so the player can immediately call another.
+    LaunchedEffect(progress.status, statusTick) {
+        when (progress.status) {
+            Hd2PuzzleStatus.COMPLETED -> {
+                delay(900L)
+                progress = progress.copy(matchedCount = 0, status = Hd2PuzzleStatus.IDLE)
+            }
+            Hd2PuzzleStatus.ERROR -> {
+                delay(500L)
+                progress = progress.copy(matchedCount = 0, status = Hd2PuzzleStatus.IDLE)
+            }
+            else -> Unit
+        }
+    }
+
+    LaunchedEffect(autoMatchedId, statusTick) {
+        if (autoMatchedId != null) {
+            delay(900L)
+            autoMatchedId = null
+        }
+    }
+
+    val expectedNextDir: StratagemDir? = remember(pinnedStratagem, progress) {
+        val target = pinnedStratagem ?: return@remember null
+        if (progress.status == Hd2PuzzleStatus.COMPLETED) return@remember null
+        target.sequence.getOrNull(progress.matchedCount)
+    }
+
+    fun handleArrowInput(dir: StratagemDir) {
+        recentTrail = (recentTrail + dir).takeLast(MAX_ARROW_TRAIL)
+        val target = pinnedStratagem
+        if (target != null) {
+            val baseMatched = if (progress.status == Hd2PuzzleStatus.COMPLETED) 0 else progress.matchedCount
+            val (nextCount, nextStatus) = advanceHd2Puzzle(target.sequence, baseMatched, dir)
+            progress = progress.copy(matchedCount = nextCount, status = nextStatus)
+            statusTick++
+            when (nextStatus) {
+                Hd2PuzzleStatus.COMPLETED -> view.performNectAdaConfirmHaptic()
+                Hd2PuzzleStatus.ERROR -> view.performNectAdaRejectHaptic()
+                else -> view.performNectAdaTapHaptic()
+            }
+        } else {
+            val candidate = freePrefix + dir
+            val completed = loadout.firstOrNull { it.sequence == candidate }
+            if (completed != null) {
+                autoMatchedId = completed.id
+                freePrefix = emptyList()
+                statusTick++
+                view.performNectAdaConfirmHaptic()
+            } else if (loadout.any { it.sequence.startsWithPrefix(candidate) }) {
+                freePrefix = candidate
+                autoMatchedId = null
+                view.performNectAdaTapHaptic()
+            } else {
+                val single = listOf(dir)
+                freePrefix = if (loadout.any { it.sequence.startsWithPrefix(single) }) single else emptyList()
+                autoMatchedId = null
+                view.performNectAdaTapHaptic()
+            }
+        }
+    }
+
+    val guidePane: @Composable (Modifier) -> Unit = { paneMod ->
+        Hd2PuzzleGuidePane(
+            loadout = loadout,
+            useArrows = useArrows,
+            progress = progress,
+            freePrefix = freePrefix,
+            autoMatchedId = autoMatchedId,
+            recentTrail = recentTrail,
+            onTogglePin = { strat ->
+                onActivity()
+                view.performNectAdaTapHaptic()
+                freePrefix = emptyList()
+                autoMatchedId = null
+                progress = if (progress.targetId == strat.id) {
+                    Hd2PuzzleProgress()
+                } else {
+                    Hd2PuzzleProgress(targetId = strat.id, matchedCount = 0, status = Hd2PuzzleStatus.IDLE)
+                }
+            },
+            modifier = paneMod
+        )
+    }
+
+    val padPane: @Composable (Modifier) -> Unit = { paneMod ->
+        Hd2ManualDpadPane(
+            linked = linked,
+            useArrows = useArrows,
+            lctrlHeld = lctrlHeld,
+            expectedNextDir = expectedNextDir,
+            onLctrlHeldChanged = { held ->
+                lctrlHeld = held
+                if (!held) {
+                    freePrefix = emptyList()
+                    if (progress.status == Hd2PuzzleStatus.MATCHING) {
+                        progress = progress.copy(matchedCount = 0, status = Hd2PuzzleStatus.IDLE)
+                    }
+                }
+            },
+            onArrowPressed = ::handleArrowInput,
+            onHidKey = onHidKey,
+            onActivity = onActivity,
+            modifier = paneMod
+        )
+    }
+
+    Box(modifier = modifier.padding(5.dp)) {
+        if (isLandscape) {
+            Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "// HD2_STRATAGEM_PAD (${loadout.size}/${Hd2StratagemCatalog.MAX_DOCK_SLOTS})",
-                    color = Hd2OledPalette.Gold,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 10.sp,
-                    letterSpacing = 1.1.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                guidePane(
+                    Modifier
+                        .weight(0.46f)
+                        .fillMaxHeight()
                 )
-                Text(
-                    text = "HOLD LCTRL ON PC · VARIABLE SCANCODE",
-                    color = Hd2OledPalette.InkMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 8.sp,
-                    letterSpacing = 0.7.sp,
-                    maxLines = 1
+                padPane(
+                    Modifier
+                        .weight(0.54f)
+                        .fillMaxHeight()
                 )
             }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Hd2ChipButton(
-                    label = if (useArrows) "ARROWS" else "WASD",
-                    accent = Hd2OledPalette.Gold,
-                    border = Hd2OledPalette.GoldBorder,
-                    surface = Hd2OledPalette.GoldSurface,
-                    onClick = onToggleInputMode
+        } else {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                guidePane(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(0.44f)
                 )
-                Hd2ChipButton(
-                    label = "EDIT",
-                    accent = Hd2OledPalette.InkStrong,
-                    border = Hd2OledPalette.Border,
-                    surface = Hd2OledPalette.Canvas,
-                    onClick = onOpenEditor
+                padPane(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(0.56f)
                 )
             }
         }
+    }
+}
 
-        // Flexible 1..8 slot responsive grid
-        Hd2FlexibleStratagemGrid(
-            loadout = loadout,
-            isLandscape = isLandscape,
-            useArrows = useArrows,
-            enabled = state.isLinked && !busy,
-            activeStratagemId = activeStratagemId,
-            onFireStratagem = onFireStratagem,
+private fun List<StratagemDir>.startsWithPrefix(prefix: List<StratagemDir>): Boolean {
+    if (prefix.isEmpty() || prefix.size > size) return false
+    for (i in prefix.indices) {
+        if (this[i] != prefix[i]) return false
+    }
+    return true
+}
+
+@Composable
+private fun Hd2PuzzleGuidePane(
+    loadout: List<Hd2StratagemDef>,
+    useArrows: Boolean,
+    progress: Hd2PuzzleProgress,
+    freePrefix: List<StratagemDir>,
+    autoMatchedId: String?,
+    recentTrail: List<StratagemDir>,
+    onTogglePin: (Hd2StratagemDef) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val pinned = loadout.firstOrNull { it.id == progress.targetId }
+    val headerLabel: String
+    val headerColor: Color
+    when {
+        progress.status == Hd2PuzzleStatus.COMPLETED && pinned != null -> {
+            headerLabel = "CALLED! · ${pinned.name.uppercase()}"
+            headerColor = Hd2OledPalette.LiveGreen
+        }
+        progress.status == Hd2PuzzleStatus.ERROR && pinned != null -> {
+            headerLabel = "MISSED · SEQUENCE RESET"
+            headerColor = Hd2OledPalette.Yellow
+        }
+        autoMatchedId != null -> {
+            val matchedName = loadout.firstOrNull { it.id == autoMatchedId }?.name?.uppercase() ?: "STRATAGEM"
+            headerLabel = "CALLED! · $matchedName"
+            headerColor = Hd2OledPalette.LiveGreen
+        }
+        pinned != null -> {
+            headerLabel = "PINNED · TAP TO UNPIN"
+            headerColor = Hd2OledPalette.Gold
+        }
+        else -> {
+            headerLabel = "SEQUENCE GUIDE · TAP TO PIN"
+            headerColor = Hd2OledPalette.InkPrimary
+        }
+    }
+
+    val trailText = remember(recentTrail) {
+        if (recentTrail.isEmpty()) "" else recentTrail.joinToString(" ") { it.arrowGlyph() }
+    }
+
+    val frameBorder = when {
+        progress.status == Hd2PuzzleStatus.COMPLETED || autoMatchedId != null -> Hd2OledPalette.LiveBorder
+        progress.status == Hd2PuzzleStatus.ERROR -> Hd2OledPalette.YellowBorder
+        else -> Hd2OledPalette.Border
+    }
+
+    OledDraftingFrame(
+        modifier = modifier,
+        backgroundColor = Hd2OledPalette.CardSurface,
+        borderColor = frameBorder,
+        overflowColor = Hd2OledPalette.OverflowLine,
+        longOverflow = 5.dp,
+        shortOverflow = 2.dp
+    ) {
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
+                .fillMaxSize()
+                .bayerDither(
+                    dotColor = Hd2OledPalette.Gold,
+                    alpha = 0.04f,
+                    fade = DitherFade.TOP_RIGHT
+                )
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // Compact status & live arrow trail header
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, Hd2OledPalette.Border)
+                    .background(Hd2OledPalette.CardHeader)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = headerLabel,
+                    color = headerColor,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.5.sp,
+                    letterSpacing = 0.7.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Text(
+                    text = if (trailText.isNotEmpty()) {
+                        trailText
+                    } else if (useArrows) {
+                        "ARROWS"
+                    } else {
+                        "WASD"
+                    },
+                    color = if (trailText.isNotEmpty()) Hd2OledPalette.Gold else Hd2OledPalette.InkMuted,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.sp,
+                    letterSpacing = 0.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Clip,
+                    modifier = Modifier.padding(start = 6.dp)
+                )
+            }
+
+            if (loadout.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "FREE-FORM ARROW PAD ACTIVE",
+                        color = Hd2OledPalette.InkMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.5.sp,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    contentPadding = PaddingValues(bottom = 2.dp)
+                ) {
+                    items(loadout, key = { it.id }) { strat ->
+                        val isPinned = progress.targetId == strat.id
+                        val isAutoCompleted = progress.targetId == null && autoMatchedId == strat.id
+                        val isAutoMatching = progress.targetId == null &&
+                            freePrefix.isNotEmpty() &&
+                            strat.sequence.startsWithPrefix(freePrefix)
+
+                        val rowMatchedCount = when {
+                            isPinned -> progress.matchedCount
+                            isAutoCompleted -> strat.sequence.size
+                            isAutoMatching -> freePrefix.size
+                            else -> 0
+                        }
+                        val rowStatus = when {
+                            isPinned -> progress.status
+                            isAutoCompleted -> Hd2PuzzleStatus.COMPLETED
+                            isAutoMatching -> Hd2PuzzleStatus.MATCHING
+                            else -> Hd2PuzzleStatus.IDLE
+                        }
+
+                        Hd2PuzzleGuideRow(
+                            stratagem = strat,
+                            isPinned = isPinned,
+                            dimmed = progress.targetId != null && !isPinned,
+                            matchedCount = rowMatchedCount,
+                            status = rowStatus,
+                            onClick = { onTogglePin(strat) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Hd2PuzzleGuideRow(
+    stratagem: Hd2StratagemDef,
+    isPinned: Boolean,
+    dimmed: Boolean,
+    matchedCount: Int,
+    status: Hd2PuzzleStatus,
+    onClick: () -> Unit
+) {
+    val theme = categoryTheme(stratagem.category)
+    val rowBorder = when {
+        status == Hd2PuzzleStatus.COMPLETED -> Hd2OledPalette.LiveGreen
+        status == Hd2PuzzleStatus.ERROR -> Hd2OledPalette.Yellow
+        isPinned -> theme.accent
+        status == Hd2PuzzleStatus.MATCHING -> Hd2OledPalette.GoldBorder
+        else -> Hd2OledPalette.Border
+    }
+    val rowBg = when {
+        status == Hd2PuzzleStatus.COMPLETED -> Hd2OledPalette.LiveSurface
+        status == Hd2PuzzleStatus.ERROR -> Hd2OledPalette.YellowSurface
+        isPinned -> theme.activeSurface
+        status == Hd2PuzzleStatus.MATCHING -> Hd2OledPalette.GoldSurface
+        else -> Hd2OledPalette.Canvas
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .graphicsLayer { alpha = if (dimmed) 0.45f else 1f }
+            .border(if (isPinned || status != Hd2PuzzleStatus.IDLE) 1.5.dp else 1.dp, rowBorder)
+            .background(rowBg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Image(
+            painter = painterResource(id = stratagem.iconRes),
+            contentDescription = stratagem.name,
+            modifier = Modifier.size(30.dp)
+        )
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stratagem.name.uppercase(),
+                    color = Hd2OledPalette.InkStrong,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 9.5.sp,
+                    letterSpacing = 0.6.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+
+                val badgeText = when {
+                    status == Hd2PuzzleStatus.COMPLETED -> "CALLED!"
+                    status == Hd2PuzzleStatus.ERROR -> "RESET"
+                    isPinned -> "PIN"
+                    else -> null
+                }
+                if (badgeText != null) {
+                    val badgeColor = when (status) {
+                        Hd2PuzzleStatus.COMPLETED -> Hd2OledPalette.LiveGreen
+                        Hd2PuzzleStatus.ERROR -> Hd2OledPalette.Yellow
+                        else -> theme.accent
+                    }
+                    Text(
+                        text = badgeText,
+                        color = badgeColor,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 8.sp,
+                        letterSpacing = 0.7.sp,
+                        modifier = Modifier.padding(start = 6.dp)
+                    )
+                }
+            }
+
+            // Individual arrow sequence tokens that light up step-by-step
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                stratagem.sequence.forEachIndexed { idx, dir ->
+                    val completedAll = status == Hd2PuzzleStatus.COMPLETED
+                    val isMatched = completedAll || idx < matchedCount
+                    val isNext = isPinned && status != Hd2PuzzleStatus.COMPLETED && idx == matchedCount
+                    val isErrFlash = status == Hd2PuzzleStatus.ERROR
+
+                    val tokenBorder = when {
+                        completedAll -> Hd2OledPalette.LiveGreen
+                        isErrFlash -> Hd2OledPalette.Yellow
+                        isMatched -> Hd2OledPalette.Gold
+                        isNext -> theme.accent
+                        else -> Hd2OledPalette.Border
+                    }
+                    val tokenBg = when {
+                        completedAll -> Hd2OledPalette.LiveSurface
+                        isErrFlash -> Hd2OledPalette.YellowSurface
+                        isMatched -> Hd2OledPalette.GoldSurface
+                        else -> Hd2OledPalette.CardSurface
+                    }
+                    val tokenInk = when {
+                        completedAll -> Hd2OledPalette.LiveGreen
+                        isErrFlash -> Hd2OledPalette.Yellow
+                        isMatched -> Hd2OledPalette.Gold
+                        isNext -> Hd2OledPalette.InkStrong
+                        else -> theme.accent.copy(alpha = 0.80f)
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .border(1.dp, tokenBorder)
+                            .background(tokenBg)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = dir.arrowGlyph(),
+                            color = tokenInk,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 10.sp,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Hd2ManualDpadPane(
+    linked: Boolean,
+    useArrows: Boolean,
+    lctrlHeld: Boolean,
+    expectedNextDir: StratagemDir?,
+    onLctrlHeldChanged: (Boolean) -> Unit,
+    onArrowPressed: (StratagemDir) -> Unit,
+    onHidKey: (scan: Int, extended: Boolean, pressed: Boolean) -> Unit,
+    onActivity: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    OledDraftingFrame(
+        modifier = modifier,
+        backgroundColor = Hd2OledPalette.CardSurface,
+        borderColor = if (lctrlHeld) Hd2OledPalette.LiveBorder else Hd2OledPalette.Border,
+        overflowColor = if (lctrlHeld) Hd2OledPalette.LiveGreen else Hd2OledPalette.OverflowLine,
+        longOverflow = 5.dp,
+        shortOverflow = 2.dp
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .bayerDither(
+                    dotColor = Hd2OledPalette.InkMuted,
+                    alpha = 0.06f,
+                    fade = DitherFade.BOTTOM_RIGHT
+                )
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Responsive HOLD LCTRL tactical bar (or hold Left Ctrl on PC keyboard)
+            Hd2HoldLctrlButton(
+                enabled = linked,
+                useArrows = useArrows,
+                held = lctrlHeld,
+                onHeldChange = { down ->
+                    onLctrlHeldChanged(down)
+                    onHidKey(LCTRL_SCAN, LCTRL_EXTENDED, down)
+                },
+                onActivity = onActivity,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+            )
+
+            // Big ergonomic inverted-T 4-direction arrow pad
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                // Top row: [spacer, UP, spacer] aligned straight above DOWN
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Spacer(modifier = Modifier.weight(1f))
+                    Hd2ArrowPadKey(
+                        dir = StratagemDir.UP,
+                        enabled = linked,
+                        useArrows = useArrows,
+                        hinted = expectedNextDir == StratagemDir.UP,
+                        onHidKey = onHidKey,
+                        onArrowPressed = onArrowPressed,
+                        onActivity = onActivity,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+
+                // Bottom row: [LEFT, DOWN, RIGHT]
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Hd2ArrowPadKey(
+                        dir = StratagemDir.LEFT,
+                        enabled = linked,
+                        useArrows = useArrows,
+                        hinted = expectedNextDir == StratagemDir.LEFT,
+                        onHidKey = onHidKey,
+                        onArrowPressed = onArrowPressed,
+                        onActivity = onActivity,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    Hd2ArrowPadKey(
+                        dir = StratagemDir.DOWN,
+                        enabled = linked,
+                        useArrows = useArrows,
+                        hinted = expectedNextDir == StratagemDir.DOWN,
+                        onHidKey = onHidKey,
+                        onArrowPressed = onArrowPressed,
+                        onActivity = onActivity,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                    Hd2ArrowPadKey(
+                        dir = StratagemDir.RIGHT,
+                        enabled = linked,
+                        useArrows = useArrows,
+                        hinted = expectedNextDir == StratagemDir.RIGHT,
+                        onHidKey = onHidKey,
+                        onArrowPressed = onArrowPressed,
+                        onActivity = onActivity,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Hd2HoldLctrlButton(
+    enabled: Boolean,
+    useArrows: Boolean,
+    held: Boolean,
+    onHeldChange: (Boolean) -> Unit,
+    onActivity: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val view = LocalView.current
+    val curEnabled by rememberUpdatedState(enabled)
+    val curOnHeldChange by rememberUpdatedState(onHeldChange)
+    val curOnActivity by rememberUpdatedState(onActivity)
+
+    val scale by animateFloatAsState(
+        targetValue = if (held) 0.98f else 1f,
+        animationSpec = tween(durationMillis = 45),
+        label = "hd2LctrlScale"
+    )
+
+    val borderColor = when {
+        !enabled -> Hd2OledPalette.Border
+        held -> Hd2OledPalette.LiveGreen
+        else -> Hd2OledPalette.GoldBorder
+    }
+    val bgColor = when {
+        !enabled -> Hd2OledPalette.Canvas
+        held -> Hd2OledPalette.LiveSurface
+        else -> Hd2OledPalette.GoldSurface
+    }
+    val labelColor = when {
+        !enabled -> Hd2OledPalette.InkDim
+        held -> Hd2OledPalette.LiveGreen
+        else -> Hd2OledPalette.Gold
+    }
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .border(if (held) 1.5.dp else 1.dp, borderColor)
+            .background(bgColor)
+            .pointerInput(enabled) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    if (!curEnabled) {
+                        view.performNectAdaRejectHaptic()
+                        waitForUpOrCancellation()
+                        return@awaitEachGesture
+                    }
+                    curOnActivity()
+                    view.performNectAdaTapHaptic()
+                    curOnHeldChange(true)
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        curOnHeldChange(false)
+                    }
+                }
+            }
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = when {
+                    !enabled -> "HOLD LCTRL · LINK STANDBY"
+                    held -> "● LCTRL HELD — PUNCH ARROWS"
+                    else -> "HOLD LCTRL  ·  OR HOLD PC CTRL"
+                },
+                color = labelColor,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 10.sp,
+                letterSpacing = 0.9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Box(
+                modifier = Modifier
+                    .border(1.dp, if (held) Hd2OledPalette.LiveBorder else Hd2OledPalette.Border)
+                    .background(Hd2OledPalette.Canvas)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = if (useArrows) "ARROWS" else "WASD",
+                    color = if (held) Hd2OledPalette.LiveGreen else Hd2OledPalette.InkPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 8.sp,
+                    letterSpacing = 0.7.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun Hd2ArrowPadKey(
+    dir: StratagemDir,
+    enabled: Boolean,
+    useArrows: Boolean,
+    hinted: Boolean,
+    onHidKey: (scan: Int, extended: Boolean, pressed: Boolean) -> Unit,
+    onArrowPressed: (StratagemDir) -> Unit,
+    onActivity: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val view = LocalView.current
+    var pressed by remember { mutableStateOf(false) }
+
+    val curEnabled by rememberUpdatedState(enabled)
+    val curUseArrows by rememberUpdatedState(useArrows)
+    val curOnHidKey by rememberUpdatedState(onHidKey)
+    val curOnArrowPressed by rememberUpdatedState(onArrowPressed)
+    val curOnActivity by rememberUpdatedState(onActivity)
+
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.94f else 1f,
+        animationSpec = tween(durationMillis = 45),
+        label = "hd2ArrowScale"
+    )
+
+    val borderColor = when {
+        !enabled -> Hd2OledPalette.Border
+        pressed -> Hd2OledPalette.Gold
+        hinted -> Hd2OledPalette.GoldBorder
+        else -> Hd2OledPalette.OverflowLine
+    }
+    val bgColor = when {
+        !enabled -> Hd2OledPalette.Canvas
+        pressed -> Hd2OledPalette.GoldSurface
+        hinted -> Hd2OledPalette.CardHeader
+        else -> Hd2OledPalette.Canvas
+    }
+    val arrowColor = when {
+        !enabled -> Hd2OledPalette.InkDim
+        pressed -> Hd2OledPalette.Gold
+        else -> Hd2OledPalette.InkStrong
+    }
+
+    Box(
+        modifier = modifier
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
+            .border(if (pressed || hinted) 1.5.dp else 1.dp, borderColor)
+            .background(bgColor)
+            .pointerInput(dir, enabled) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    if (!curEnabled) {
+                        view.performNectAdaRejectHaptic()
+                        waitForUpOrCancellation()
+                        return@awaitEachGesture
+                    }
+                    val (scan, extended) = hd2DirToScancode(dir, curUseArrows)
+                    pressed = true
+                    curOnActivity()
+                    curOnHidKey(scan, extended, true)
+                    curOnArrowPressed(dir)
+                    try {
+                        waitForUpOrCancellation()
+                    } finally {
+                        pressed = false
+                        curOnHidKey(scan, extended, false)
+                    }
+                }
+            }
+    ) {
+        if (pressed || hinted) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(if (pressed) Hd2OledPalette.Gold else Hd2OledPalette.GoldBorder)
+            )
+        }
+
+        if (!useArrows) {
+            Text(
+                text = dir.wasdGlyph(),
+                color = if (pressed) Hd2OledPalette.Gold else Hd2OledPalette.InkMuted,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                fontSize = 9.sp,
+                letterSpacing = 0.6.sp,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 5.dp, end = 7.dp)
+            )
+        }
+
+        Text(
+            text = dir.arrowGlyph(),
+            color = arrowColor,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Black,
+            fontSize = 30.sp,
+            modifier = Modifier.align(Alignment.Center)
         )
     }
 }
@@ -249,10 +1175,10 @@ private fun Hd2FlexibleStratagemGrid(
     if (count == 0) {
         Box(modifier = modifier, contentAlignment = Alignment.Center) {
             Text(
-                text = "TAP EDIT TO ADD STRATAGEMS (UP TO 8)",
+                text = "TAP CHANGE STRATAGEM TO ADD LOADOUT (UP TO 8)",
                 color = Hd2OledPalette.InkMuted,
                 fontFamily = FontFamily.Monospace,
-                fontSize = 11.sp,
+                fontSize = 10.5.sp,
                 letterSpacing = 1.0.sp
             )
         }
@@ -262,7 +1188,10 @@ private fun Hd2FlexibleStratagemGrid(
     // Single stratagem: centered showcase card
     if (count == 1) {
         val strat = loadout[0]
-        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        Box(
+            modifier = modifier.padding(5.dp),
+            contentAlignment = Alignment.Center
+        ) {
             Hd2StratagemTile(
                 stratagem = strat,
                 horizontalCard = isLandscape,
@@ -304,15 +1233,15 @@ private fun Hd2FlexibleStratagemGrid(
     val horizontalCard = (isLandscape && count <= 4 && count != 3) || (!isLandscape && count <= 3)
 
     Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(7.dp)
+        modifier = modifier.padding(5.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
         for (rowItems in rows) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
-                horizontalArrangement = Arrangement.spacedBy(7.dp)
+                horizontalArrangement = Arrangement.spacedBy(9.dp)
             ) {
                 for (strat in rowItems) {
                     Hd2StratagemTile(
@@ -344,121 +1273,146 @@ private fun Hd2StratagemTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val view = LocalView.current
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val (pulsing, triggerPulse) = rememberTapPulse()
     val scale by animateFloatAsState(
-        targetValue = if (pressed) 0.94f else 1f,
-        animationSpec = tween(durationMillis = 60),
+        targetValue = if (pressed) 0.95f else 1f,
+        animationSpec = tween(durationMillis = 55),
         label = "hd2TileScale"
     )
     val lit = transmitting || pressed || pulsing
 
     val theme = categoryTheme(stratagem.category)
     val borderColor = if (lit) theme.accent else theme.border
-    val bgColor = if (lit) theme.activeSurface else Hd2OledPalette.Canvas
+    val bgColor = if (lit) theme.activeSurface else Hd2OledPalette.CardSurface
+    val overflowColor = if (lit) theme.accent else Hd2OledPalette.OverflowLine
 
-    Box(
+    OledDraftingFrame(
         modifier = modifier
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
-            .border(if (lit) 1.5.dp else 1.dp, borderColor)
-            .background(bgColor)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,
                 onClick = {
-                    triggerPulse()
-                    onClick()
+                    if (!enabled) {
+                        view.performNectAdaRejectHaptic()
+                    } else {
+                        view.performNectAdaTapHaptic()
+                        triggerPulse()
+                        onClick()
+                    }
                 }
-            )
-            .padding(
-                horizontal = if (compact) 6.dp else 10.dp,
-                vertical = if (compact) 6.dp else 8.dp
             ),
-        contentAlignment = Alignment.Center
+        backgroundColor = bgColor,
+        borderColor = borderColor,
+        overflowColor = overflowColor,
+        longOverflow = 5.dp,
+        shortOverflow = 2.dp
     ) {
-        if (horizontalCard) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Image(
-                    painter = painterResource(id = stratagem.iconRes),
-                    contentDescription = stratagem.name,
-                    modifier = Modifier.size(if (compact) 46.dp else 60.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .bayerDither(
+                    dotColor = theme.accent,
+                    alpha = if (lit) 0.12f else 0.05f,
+                    fade = DitherFade.BOTTOM_RIGHT
                 )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(
+                    horizontal = if (compact) 7.dp else 11.dp,
+                    vertical = if (compact) 6.dp else 9.dp
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            if (horizontalCard) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Image(
+                        painter = painterResource(id = stratagem.iconRes),
+                        contentDescription = stratagem.name,
+                        modifier = Modifier.size(if (compact) 46.dp else 60.dp)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = stratagem.name.uppercase(),
+                            color = Hd2OledPalette.InkStrong,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            letterSpacing = 0.8.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (transmitting) "TRANSMITTING..." else stratagem.arrowsText,
+                            color = theme.accent,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            letterSpacing = 0.6.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!useArrows && !transmitting) {
+                            Text(
+                                text = stratagem.wasdText,
+                                color = Hd2OledPalette.InkMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 8.sp,
+                                letterSpacing = 0.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 5.dp)
+                ) {
+                    Image(
+                        painter = painterResource(id = stratagem.iconRes),
+                        contentDescription = stratagem.name,
+                        modifier = Modifier.size(if (compact) 38.dp else 54.dp)
+                    )
                     Text(
                         text = stratagem.name.uppercase(),
                         color = Hd2OledPalette.InkStrong,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        letterSpacing = 0.8.sp,
-                        maxLines = 2,
+                        fontSize = if (compact) 9.sp else 11.sp,
+                        letterSpacing = 0.5.sp,
+                        textAlign = TextAlign.Center,
+                        maxLines = if (compact) 1 else 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = if (transmitting) "TRANSMITTING..." else stratagem.arrowsText,
+                        text = if (transmitting) "SENDING..." else stratagem.arrowsText,
                         color = theme.accent,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        letterSpacing = 0.6.sp,
+                        fontSize = if (compact) 9.sp else 11.sp,
+                        letterSpacing = 0.3.sp,
+                        textAlign = TextAlign.Center,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (!useArrows && !transmitting) {
-                        Text(
-                            text = stratagem.wasdText,
-                            color = Hd2OledPalette.InkMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 8.sp,
-                            letterSpacing = 0.5.sp,
-                            maxLines = 1
-                        )
-                    }
                 }
-            }
-        } else {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 5.dp)
-            ) {
-                Image(
-                    painter = painterResource(id = stratagem.iconRes),
-                    contentDescription = stratagem.name,
-                    modifier = Modifier.size(if (compact) 38.dp else 54.dp)
-                )
-                Text(
-                    text = stratagem.name.uppercase(),
-                    color = Hd2OledPalette.InkStrong,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = if (compact) 9.sp else 11.sp,
-                    letterSpacing = 0.5.sp,
-                    textAlign = TextAlign.Center,
-                    maxLines = if (compact) 1 else 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (transmitting) "SENDING..." else stratagem.arrowsText,
-                    color = theme.accent,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = if (compact) 9.sp else 11.sp,
-                    letterSpacing = 0.3.sp,
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
     }
@@ -494,7 +1448,9 @@ private fun Hd2LoadoutEditorScreen(
     }
 
     Column(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Hd2OledPalette.Canvas),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         // Editor Header Bar
@@ -519,14 +1475,14 @@ private fun Hd2LoadoutEditorScreen(
                     label = "RESET",
                     accent = Hd2OledPalette.InkPrimary,
                     border = Hd2OledPalette.Border,
-                    surface = Hd2OledPalette.Canvas,
+                    surface = Hd2OledPalette.CardSurface,
                     onClick = { commit(Hd2StratagemCatalog.defaultLoadoutIds) }
                 )
                 Hd2ChipButton(
                     label = "CLEAR",
-                    accent = Hd2OledPalette.Red,
-                    border = Hd2OledPalette.RedBorder,
-                    surface = Hd2OledPalette.Canvas,
+                    accent = Hd2OledPalette.Yellow,
+                    border = Hd2OledPalette.YellowBorder,
+                    surface = Hd2OledPalette.YellowSurface,
                     onClick = { draftIds = emptyList() }
                 )
                 Hd2ChipButton(
@@ -600,7 +1556,7 @@ private fun Hd2LoadoutEditorScreen(
                 modifier = Modifier
                     .weight(if (isLandscape) 0.42f else 1f)
                     .border(1.dp, Hd2OledPalette.Border)
-                    .background(Hd2OledPalette.Canvas)
+                    .background(Hd2OledPalette.CardSurface)
                     .padding(horizontal = 8.dp, vertical = 6.dp)
             ) {
                 Row(
@@ -685,7 +1641,7 @@ private fun Hd2LoadoutEditorScreen(
                             width = if (isSelected) 1.5.dp else 1.dp,
                             color = if (isSelected) theme.accent else Hd2OledPalette.Border
                         )
-                        .background(if (isSelected) theme.activeSurface else Hd2OledPalette.Canvas)
+                        .background(if (isSelected) theme.activeSurface else Hd2OledPalette.CardSurface)
                         .clickable(enabled = isSelected || canAdd) {
                             val next = if (isSelected) {
                                 draftIds.filterNot { it == strat.id }
@@ -764,7 +1720,7 @@ private fun CategoryFilterRow(
                 label = cat.label,
                 accent = if (isSel) theme.accent else Hd2OledPalette.InkMuted,
                 border = if (isSel) theme.border else Hd2OledPalette.Border,
-                surface = if (isSel) theme.activeSurface else Hd2OledPalette.Canvas,
+                surface = if (isSel) theme.activeSurface else Hd2OledPalette.CardSurface,
                 onClick = { onSelect(cat) }
             )
         }
@@ -796,7 +1752,7 @@ private fun Hd2ChipButton(
                 scaleY = scale
             }
             .border(if (lit) 1.5.dp else 1.dp, if (lit) accent else border)
-            .background(if (lit) Color(0xFF1D1D24) else surface)
+            .background(if (lit) Hd2OledPalette.SurfacePressed else surface)
             .clickable(
                 interactionSource = interactionSource,
                 indication = null,

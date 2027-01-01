@@ -129,7 +129,7 @@ data class InputLayoutConfig(
 @Serializable
 data class InputPadConfig(
     val layout: InputLayoutConfig = InputLayoutConfig(),
-    val touchpadMode: TouchpadMode = TouchpadMode.GESTURE,
+    val touchpadMode: TouchpadMode = TouchpadMode.LMR_BUTTONS,
     val pointerSpeed: Float = DEFAULT_POINTER_SPEED,
     val scrollSpeed: Float = DEFAULT_SCROLL_SPEED,
     val naturalScroll: Boolean = false,
@@ -137,7 +137,7 @@ data class InputPadConfig(
     val pointerAccel: Boolean = true,
     val imeLiveMode: Boolean = true,
     val touchpadHz: TouchpadHzMode = TouchpadHzMode.HZ_120,
-    val modifierHoldOnly: Boolean = false
+    val modifierHoldOnly: Boolean = true
 ) {
     fun sanitized(): InputPadConfig {
         val cleanPointerSpeed = if (pointerSpeed.isFinite()) {
@@ -152,8 +152,10 @@ data class InputPadConfig(
         }
         return copy(
             layout = layout.sanitized(),
+            touchpadMode = TouchpadMode.LMR_BUTTONS,
             pointerSpeed = cleanPointerSpeed,
-            scrollSpeed = cleanScrollSpeed
+            scrollSpeed = cleanScrollSpeed,
+            modifierHoldOnly = true
         )
     }
 

@@ -3,18 +3,22 @@
 @theme inline {
   --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --color-hyde-dark: #09090b;
+  --color-hyde-dark: #141417;
   --color-hyde-primary: #18181b;
   --color-hyde-light: #d4d4d8;
   --color-hyde-emerald: #2eb846;
-  --color-surface: #ffffff;
-  --color-canvas: #f5f5f7;
+  --color-surface: #fafafb;
+  --color-canvas: #f3f3f6;
 }
 
 @layer base {
   * {
     box-sizing: border-box;
     -webkit-tap-highlight-color: transparent;
+  }
+
+  html {
+    scroll-padding-top: 7.5rem;
   }
 
   html,
@@ -25,8 +29,8 @@
   }
 
   body {
-    background-color: #f5f5f7;
-    color: #18181b;
+    background-color: var(--color-canvas);
+    color: var(--color-hyde-primary);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -45,16 +49,43 @@ dialog.hyde-dialog:modal {
   margin: auto;
   padding: 0;
   border: 1px solid #d4d4d8;
-  background: #ffffff;
+  background: #fafafb;
   color: #18181b;
-  box-shadow: 10px 10px 0px 0px rgba(24, 24, 27, 0.22);
+  box-shadow: 10px 10px 0px 0px rgba(24, 24, 27, 0.18);
 }
 
 dialog.hyde-dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
-  background-color: rgba(9, 9, 11, 0.58);
+  background-color: rgba(24, 24, 27, 0.52);
   backdrop-filter: blur(2px);
+}
+
+/* State-aware sticky top deck (TopNavbar + TelemetryStrip) */
+.sticky-top-deck {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  width: 100%;
+  container-type: scroll-state;
+  container-name: top-deck;
+}
+
+.sticky-top-deck-surface {
+  box-shadow: 0 1px 0 rgba(24, 24, 27, 0.05), 0 4px 12px -4px rgba(24, 24, 27, 0.06);
+  transition: box-shadow 0.2s ease;
+}
+
+@container top-deck scroll-state(stuck: top) {
+  .sticky-top-deck-surface {
+    box-shadow: 0 1px 0 rgba(24, 24, 27, 0.1), 0 10px 24px -8px rgba(24, 24, 27, 0.14);
+  }
+}
+
+@media (forced-colors: active) {
+  .sticky-top-deck-surface {
+    border-bottom: 1px solid CanvasText;
+  }
 }
 
 /* Subtle custom scrollbars */
@@ -151,38 +182,38 @@ dialog.hyde-dialog::backdrop {
 @keyframes diamond-explode {
   0% {
     transform: scale(1);
-    opacity: 0.85;
+    opacity: 0.78;
   }
   100% {
-    transform: scale(2.4);
+    transform: scale(1.75);
     opacity: 0;
   }
 }
 
 .animate-diamond-explode {
   @media (prefers-reduced-motion: no-preference) {
-    animation: diamond-explode 0.55s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    animation: diamond-explode 0.52s cubic-bezier(0.16, 1, 0.3, 1) forwards;
   }
 }
 
 @keyframes diamond-beat {
   0% {
     transform: scale(1);
-    opacity: 0.9;
+    opacity: 0.58;
   }
-  48% {
-    transform: scale(2.35);
+  52% {
+    transform: scale(1.52);
     opacity: 0;
   }
   100% {
-    transform: scale(2.35);
+    transform: scale(1.52);
     opacity: 0;
   }
 }
 
 .animate-diamond-beat {
   @media (prefers-reduced-motion: no-preference) {
-    animation: diamond-beat 1.35s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+    animation: diamond-beat 2.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
   }
 }
 
@@ -240,7 +271,7 @@ input[type="range"].hyde-slider::-webkit-slider-thumb {
   margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
   border-radius: 0;
   background: var(--slider-thumb-color);
-  border: 2px solid #ffffff;
+  border: 2px solid #fafafb;
   box-shadow: 0 0 0 1px #18181b;
   cursor: pointer;
 }
@@ -263,7 +294,7 @@ input[type="range"].hyde-slider::-moz-range-thumb {
   block-size: var(--slider-thumb-size);
   border-radius: 0;
   background: var(--slider-thumb-color);
-  border: 2px solid #ffffff;
+  border: 2px solid #fafafb;
   box-shadow: 0 0 0 1px #18181b;
   cursor: pointer;
 }

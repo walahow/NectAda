@@ -2054,7 +2054,8 @@ impl NectAdaEngine {
         let tr_dock = Arc::clone(&transport);
         tasks.push(tokio::spawn(async move {
             let mut last_sent: Option<ControlMessage> = None;
-            let mut clipboard_watcher = dock::ClipboardWatcher::default();
+            let mut clipboard_watcher = Some(dock::ClipboardWatcher::default());
+            let mut media_watcher = Some(dock::MediaWatcher::default());
             let mut last_media = dock::MediaSnapshot::default();
             let mut last_media_poll = Instant::now() - Duration::from_secs(10);
             let mut was_dock_active = false;
@@ -2079,25 +2080,64 @@ impl NectAdaEngine {
 
                 let dock_active_now = inner_dock.telemetry.read().oled_blackout;
                 if dock_active_now && !was_dock_active {
-                    clipboard_watcher.reset();
+                    if let Some(cw) = clipboard_watcher.as_mut() {
+                        cw.reset();
+                    }
+                    if let Some(mw) = media_watcher.as_mut() {
+                        mw.reset();
+                    }
                     last_media_poll = Instant::now() - Duration::from_secs(10);
                 } else if !dock_active_now && was_dock_active {
-                    clipboard_watcher.reset();
+                    if let Some(cw) = clipboard_watcher.as_mut() {
+                        cw.reset();
+                    }
+                    if let Some(mw) = media_watcher.as_mut() {
+                        mw.reset();
+                    }
                     last_media = dock::MediaSnapshot::default();
                 }
                 was_dock_active = dock_active_now;
 
-                let (clip_kind, clip_preview) = if dock_active_now {
-                    let clip = clipboard_watcher.poll();
-                    (clip.kind, clip.preview)
+                let (clip_kind, clip_preview, clip_image_b64) = if dock_active_now {
+                    let clip = if clipboard_watcher
+                        .as_ref()
+                        .is_none_or(dock::ClipboardWatcher::needs_refresh)
+                    {
+                        let mut cw = clipboard_watcher.take().unwrap_or_default();
+                        match tokio::task::spawn_blocking(move || {
+                            let snap = cw.poll();
+                            (cw, snap)
+                        })
+                        .await
+                        {
+                            Ok((cw_back, snap)) => {
+                                clipboard_watcher = Some(cw_back);
+                                snap
+                            }
+                            Err(_) => dock::ClipboardSnapshot::default(),
+                        }
+                    } else {
+                        clipboard_watcher
+                            .as_ref()
+                            .map(dock::ClipboardWatcher::cached)
+                            .unwrap_or_default()
+                    };
+                    (clip.kind, clip.preview, clip.image_b64)
                 } else {
-                    (ClipboardKind::Empty, None)
+                    (ClipboardKind::Empty, None, None)
                 };
 
                 if dock_active_now
                     && (notified || last_media_poll.elapsed() >= Duration::from_millis(700))
                 {
-                    if let Ok(snap) = tokio::task::spawn_blocking(dock::read_media_snapshot).await {
+                    let mut mw = media_watcher.take().unwrap_or_default();
+                    if let Ok((mw_back, snap)) = tokio::task::spawn_blocking(move || {
+                        let snap = mw.poll();
+                        (mw, snap)
+                    })
+                    .await
+                    {
+                        media_watcher = Some(mw_back);
                         last_media = snap;
                     }
                     last_media_poll = Instant::now();
@@ -2129,8 +2169,14 @@ impl NectAdaEngine {
                         None
                     },
                     media_playing: dock_active_now && last_media.playing,
+                    media_thumbnail_b64: if dock_active_now {
+                        last_media.thumbnail_b64.clone()
+                    } else {
+                        None
+                    },
                     clipboard_kind: clip_kind,
                     clipboard_preview: clip_preview,
+                    clipboard_image_b64: clip_image_b64,
                 };
 
                 if last_sent.as_ref() != Some(&msg) {

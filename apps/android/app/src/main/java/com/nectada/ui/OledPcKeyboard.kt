@@ -68,20 +68,21 @@ data class PcKeyDef(
     val isFnToggle: Boolean = false
 )
 
-private val OledKbCanvas = Color(0xFF000000)
-private val OledKbPressedFill = Color(0xFF141418)
-private val OledKbBorderRest = Color(0xFF222228)
-private val OledKbBorderPressed = Color(0xFF71717A)
-private val OledKbBorderDisabled = Color(0xFF16161A)
-private val OledKbInkPrimary = Color(0xFFD4D4D8)
-private val OledKbInkMuted = Color(0xFF52525B)
-private val OledKbInkDisabled = Color(0xFF3F3F46)
-private val OledKbAmber = Color(0xFFD97706)
-private val OledKbAmberTint = Color(0x1AD97706)
-private val OledKbLiveGreen = Color(0xFF239E3B)
-private val OledKbLiveGreenTint = Color(0x1A239E3B)
-private val OledKbCyan = Color(0xFF49ADC9)
-private val OledKbCyanTint = Color(0x1A49ADC9)
+private val OledKbCanvas = DockDarkColors.Canvas
+private val OledKbKeySurface = DockDarkColors.CardSurface
+private val OledKbModSurface = DockDarkColors.CardHeader
+private val OledKbPressedFill = DockDarkColors.SurfacePressed
+private val OledKbBorderRest = DockDarkColors.Border
+private val OledKbBorderDisabled = DockDarkColors.BorderSubtle
+private val OledKbInkPrimary = DockDarkColors.InkStrong
+private val OledKbInkMuted = DockDarkColors.InkMuted
+private val OledKbInkDisabled = DockDarkColors.InkDim
+private val OledKbYellow = DockDarkColors.Yellow
+private val OledKbYellowSurface = DockDarkColors.YellowSurface
+private val OledKbLiveGreen = DockDarkColors.LiveGreen
+private val OledKbLiveSurface = DockDarkColors.LiveSurface
+private val OledKbCyan = DockDarkColors.Cyan
+private val OledKbCyanSurface = DockDarkColors.CyanSurface
 
 private const val MOD_TAP_MAX_MS = 260L
 private const val MOD_DOUBLE_TAP_WINDOW_MS = 450L
@@ -193,7 +194,7 @@ private class ModifierInteractionTracker {
 @Composable
 internal fun OledPcKeyboard(
     enabled: Boolean,
-    modifierHoldOnly: Boolean = false,
+    modifierHoldOnly: Boolean = true,
     modifierStates: Map<ModifierKey, ModifierLatchState>,
     onModifierStateChange: (ModifierKey, ModifierLatchState) -> Unit,
     onKeyEvent: (scan: Int, extended: Boolean, pressed: Boolean) -> Unit,
@@ -317,29 +318,34 @@ private fun OledPcKeyCap(
     }
     val hasFnMapping = keyDef.fnLabel != null && keyDef.fnScan != null
     val fnHighlighted = fnActive && (keyDef.isFnToggle || hasFnMapping)
+    val isUtilityKey = keyDef.modifier != null ||
+        keyDef.isFnToggle ||
+        keyDef.weight > 1.15f ||
+        keyDef.label == "ESC"
 
     val borderColor = when {
         !enabled -> OledKbBorderDisabled
-        modKey != null && modState == ModifierLatchState.ONE_SHOT -> OledKbAmber
-        modKey != null && modState == ModifierLatchState.LOCKED -> OledKbLiveGreen
+        modKey != null && (modState == ModifierLatchState.HELD || modState == ModifierLatchState.LOCKED) -> OledKbLiveGreen
+        modKey != null && modState == ModifierLatchState.ONE_SHOT -> OledKbYellow
         fnHighlighted -> OledKbCyan
-        pressed || modState == ModifierLatchState.HELD -> OledKbBorderPressed
+        pressed -> OledKbInkPrimary
         else -> OledKbBorderRest
     }
 
     val fillColor = when {
         !enabled -> OledKbCanvas
+        modKey != null && (modState == ModifierLatchState.HELD || modState == ModifierLatchState.LOCKED) -> OledKbLiveSurface
+        modKey != null && modState == ModifierLatchState.ONE_SHOT -> OledKbYellowSurface
+        keyDef.isFnToggle && fnActive -> OledKbCyanSurface
         pressed -> OledKbPressedFill
-        modKey != null && modState == ModifierLatchState.ONE_SHOT -> OledKbAmberTint
-        modKey != null && modState == ModifierLatchState.LOCKED -> OledKbLiveGreenTint
-        keyDef.isFnToggle && fnActive -> OledKbCyanTint
-        else -> OledKbCanvas
+        isUtilityKey -> OledKbModSurface
+        else -> OledKbKeySurface
     }
 
     val primaryTextColor = when {
         !enabled -> OledKbInkDisabled
-        modKey != null && modState == ModifierLatchState.ONE_SHOT -> OledKbAmber
-        modKey != null && modState == ModifierLatchState.LOCKED -> OledKbLiveGreen
+        modKey != null && (modState == ModifierLatchState.HELD || modState == ModifierLatchState.LOCKED) -> OledKbLiveGreen
+        modKey != null && modState == ModifierLatchState.ONE_SHOT -> OledKbYellow
         fnHighlighted -> OledKbCyan
         else -> OledKbInkPrimary
     }
@@ -361,8 +367,8 @@ private fun OledPcKeyCap(
 
     val accentTopBarColor: Color? = when {
         !enabled -> null
-        modKey != null && modState == ModifierLatchState.ONE_SHOT -> OledKbAmber
-        modKey != null && modState == ModifierLatchState.LOCKED -> OledKbLiveGreen
+        modKey != null && (modState == ModifierLatchState.HELD || modState == ModifierLatchState.LOCKED) -> OledKbLiveGreen
+        modKey != null && modState == ModifierLatchState.ONE_SHOT -> OledKbYellow
         keyDef.isFnToggle && fnActive -> OledKbCyan
         else -> null
     }

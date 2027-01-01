@@ -12,6 +12,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -19,7 +21,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredHeight
@@ -40,6 +41,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -66,6 +69,9 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private val DisplayPillBg = Color(0xE60D0D12)
+private val DisplayStartPressedBg = Color(0xFF132A18)
 
 enum class DisplayScaleMode(val label: String) {
     FIT("FIT"),
@@ -479,25 +485,6 @@ class DisplayNativeTouchEngine(
     }
 }
 
-private object DisplayOledPalette {
-    val Canvas = Color(0xFF000000)
-    val PillBg = Color(0xD808080C)
-    val Border = Color(0xFF282832)
-    val BorderActive = Color(0xFF49ADC9)
-    val InkStrong = Color(0xFFE4E4E7)
-    val InkPrimary = Color(0xFFA1A1AA)
-    val InkMuted = Color(0xFF63636E)
-    val Cyan = Color(0xFF49ADC9)
-    val CyanBorder = Color(0xFF1F4B58)
-    val CyanSurface = Color(0xFF061317)
-    val LiveGreen = Color(0xFF239E3B)
-    val LiveBorder = Color(0xFF1A4D26)
-    val LiveSurface = Color(0xFF07140A)
-    val Amber = Color(0xFFD97706)
-    val AmberBorder = Color(0xFF5A370D)
-    val AmberSurface = Color(0xFF140D04)
-}
-
 @Composable
 internal fun DisplayDockSection(
     state: LinkUiState,
@@ -529,6 +516,7 @@ internal fun DisplayDockSection(
     var pillSizePx by remember { mutableStateOf(IntSize.Zero) }
     var pillDragging by remember { mutableStateOf(false) }
     var pillIdleDimmed by remember { mutableStateOf(false) }
+    var absorbingDismissGesture by remember { mutableStateOf(false) }
 
     val curOnMove by rememberUpdatedState(onHidMouseMove)
     val curOnMoveAbs by rememberUpdatedState(onHidMouseMoveAbs)
@@ -636,6 +624,7 @@ internal fun DisplayDockSection(
             decoder.configure(disp.width, disp.height, disp.fps, disp.codec)
             curOnRequestKeyframe()
         } else {
+            absorbingDismissGesture = false
             decoder.stop()
             nativeTouchEngine.reset()
             directTouchEngine.reset()
@@ -673,87 +662,131 @@ internal fun DisplayDockSection(
     )
 
     if (!disp.active || !state.isLinked) {
-        // Standby architectural OLED screen with full topBar + 1-tap start
+        // Standby architectural screen: clean overflowing drafting frame + Brand Green action trigger
+        val startInteraction = remember { MutableInteractionSource() }
+        val startPressed by startInteraction.collectIsPressedAsState()
+        val startScale by animateFloatAsState(
+            targetValue = if (startPressed) 0.96f else 1f,
+            animationSpec = tween(durationMillis = 60),
+            label = "displayStartScale"
+        )
+        val tickColor = if (state.isLinked) DockDarkColors.LiveBorder else DockDarkColors.Border
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(DisplayOledPalette.Canvas)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+                .background(DockDarkColors.Canvas),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             topBar()
 
-            Box(
+            OledDraftingFrame(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .border(1.dp, DisplayOledPalette.Border)
-                    .background(DisplayOledPalette.Canvas),
-                contentAlignment = Alignment.Center
+                    .weight(1f),
+                backgroundColor = DockDarkColors.CardSurface,
+                borderColor = if (state.isLinked) DockDarkColors.LiveBorder else DockDarkColors.Border,
+                overflowColor = if (state.isLinked) {
+                    DockDarkColors.LiveGreen.copy(alpha = 0.72f)
+                } else {
+                    DockDarkColors.OverflowLine
+                },
+                longOverflow = 7.dp,
+                shortOverflow = 3.dp
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.padding(20.dp)
-                ) {
-                    Text(
-                        text = "// EXTENDED_DISPLAY_USB",
-                        color = DisplayOledPalette.Cyan,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 11.sp,
-                        letterSpacing = 1.4.sp
-                    )
-                    Text(
-                        text = if (state.isLinked) {
-                            "EXTEND WINDOWS 11 ONTO THIS PHONE OVER USB TETHERING"
-                        } else {
-                            "CONNECT PC OVER USB TETHERING TO START EXTENDED DISPLAY"
-                        },
-                        color = DisplayOledPalette.InkPrimary,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                        letterSpacing = 0.7.sp
-                    )
-                    if (decoderError != null) {
-                        Text(
-                            text = "DECODER: $decoderError",
-                            color = DisplayOledPalette.Amber,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .bayerDither(
+                            dotColor = if (state.isLinked) DockDarkColors.LiveGreen else DockDarkColors.InkMuted,
+                            alpha = 0.08f,
+                            pixelSizeDp = 2.dp,
+                            fade = DitherFade.BOTTOM_RIGHT
                         )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .border(
-                                1.5.dp,
-                                if (state.isLinked) DisplayOledPalette.Cyan else DisplayOledPalette.Border
-                            )
-                            .background(
-                                if (state.isLinked) DisplayOledPalette.CyanSurface else DisplayOledPalette.Canvas
-                            )
-                            .clickable(enabled = state.isLinked) {
-                                view.performNectAdaConfirmHaptic()
-                                onSetDisplayActive(true)
+                        .drawBehind {
+                            val inset = 14.dp.toPx()
+                            val arm = 12.dp.toPx()
+                            val stroke = 1.dp.toPx()
+                            val w = size.width
+                            val h = size.height
+                            if (w > inset * 2f + arm * 2f && h > inset * 2f + arm * 2f) {
+                                // Top-left viewfinder bracket
+                                drawLine(tickColor, Offset(inset, inset), Offset(inset + arm, inset), stroke)
+                                drawLine(tickColor, Offset(inset, inset), Offset(inset, inset + arm), stroke)
+                                // Top-right viewfinder bracket
+                                drawLine(tickColor, Offset(w - inset - arm, inset), Offset(w - inset, inset), stroke)
+                                drawLine(tickColor, Offset(w - inset, inset), Offset(w - inset, inset + arm), stroke)
+                                // Bottom-left viewfinder bracket
+                                drawLine(tickColor, Offset(inset, h - inset), Offset(inset + arm, h - inset), stroke)
+                                drawLine(tickColor, Offset(inset, h - inset - arm), Offset(inset, h - inset), stroke)
+                                // Bottom-right viewfinder bracket
+                                drawLine(tickColor, Offset(w - inset - arm, h - inset), Offset(w - inset, h - inset), stroke)
+                                drawLine(tickColor, Offset(w - inset, h - inset - arm), Offset(w - inset, h - inset), stroke)
                             }
-                            .padding(horizontal = 18.dp, vertical = 10.dp)
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(20.dp)
                     ) {
-                        Text(
-                            text = if (state.isLinked) "START EXTENDED SCREEN" else "AWAITING PC LINK",
-                            color = if (state.isLinked) DisplayOledPalette.Cyan else DisplayOledPalette.InkMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 10.5.sp,
-                            letterSpacing = 1.1.sp
-                        )
+                        if (decoderError != null) {
+                            Text(
+                                text = "DECODER: $decoderError",
+                                color = DockDarkColors.Yellow,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 9.5.sp,
+                                letterSpacing = 0.6.sp
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .graphicsLayer {
+                                    scaleX = startScale
+                                    scaleY = startScale
+                                }
+                                .border(
+                                    1.5.dp,
+                                    if (state.isLinked) DockDarkColors.LiveGreen else DockDarkColors.Border
+                                )
+                                .background(
+                                    when {
+                                        startPressed && state.isLinked -> DisplayStartPressedBg
+                                        state.isLinked -> DockDarkColors.LiveSurface
+                                        else -> DockDarkColors.Canvas
+                                    }
+                                )
+                                .clickable(
+                                    interactionSource = startInteraction,
+                                    indication = null,
+                                    enabled = state.isLinked
+                                ) {
+                                    view.performNectAdaConfirmHaptic()
+                                    onSetDisplayActive(true)
+                                }
+                                .padding(horizontal = 22.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (state.isLinked) {
+                                LiveDiamond(
+                                    color = DockDarkColors.LiveGreen,
+                                    pulse = true,
+                                    size = 8.dp
+                                )
+                            }
+                            Text(
+                                text = if (state.isLinked) "START EXTENDED SCREEN" else "AWAITING PC LINK",
+                                color = if (state.isLinked) DockDarkColors.LiveGreen else DockDarkColors.InkMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp,
+                                letterSpacing = 1.2.sp
+                            )
+                        }
                     }
-                    Text(
-                        text = "60 FPS HW DECODE · TOUCH / TRACKPAD / VIEW · DEDICATED :49203 PIPE",
-                        color = DisplayOledPalette.InkMuted,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 8.5.sp,
-                        letterSpacing = 0.6.sp
-                    )
                 }
             }
         }
@@ -765,7 +798,7 @@ internal fun DisplayDockSection(
         modifier = Modifier
             .fillMaxSize()
             .clipToBounds()
-            .background(DisplayOledPalette.Canvas)
+            .background(DockDarkColors.Canvas)
     ) {
         val containerWPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val containerHPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
@@ -880,6 +913,30 @@ internal fun DisplayDockSection(
                 }
         )
 
+        // Tap anywhere outside the expanded floating pill to collapse it immediately without clicking the PC.
+        if (pillExpanded || absorbingDismissGesture) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            absorbingDismissGesture = true
+                            pillExpanded = false
+                            try {
+                                do {
+                                    val ev = awaitPointerEvent(PointerEventPass.Main)
+                                    ev.changes.forEach { it.consume() }
+                                } while (ev.changes.any { it.pressed })
+                            } finally {
+                                absorbingDismissGesture = false
+                            }
+                        }
+                    }
+            )
+        }
+
         // Movable, auto-hiding Floating Edge Pill (freely draggable anywhere on screen, saved in prefs)
         val pillMarginPx = with(LocalDensity.current) { 8.dp.toPx() }
         val pillMaxX = (containerWPx - pillSizePx.width.toFloat() - pillMarginPx * 2f).coerceAtLeast(0f)
@@ -898,9 +955,9 @@ internal fun DisplayDockSection(
                     .graphicsLayer { alpha = collapsedPillAlpha }
                     .border(
                         1.dp,
-                        if (pillDragging) DisplayOledPalette.BorderActive else DisplayOledPalette.Border
+                        if (pillDragging) DockDarkColors.LiveGreen else DockDarkColors.LiveBorder
                     )
-                    .background(DisplayOledPalette.PillBg)
+                    .background(DisplayPillBg)
                     .pointerInput(Unit) {
                         val slopPx = 8f * density
                         awaitEachGesture {
@@ -952,18 +1009,18 @@ internal fun DisplayDockSection(
             ) {
                 Text(
                     text = "⋮⋮",
-                    color = DisplayOledPalette.InkMuted,
+                    color = DockDarkColors.InkMuted,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 8.sp
                 )
                 Box(
                     modifier = Modifier
                         .size(5.dp)
-                        .background(DisplayOledPalette.LiveGreen)
+                        .background(DockDarkColors.LiveGreen)
                 )
                 Text(
                     text = "${touchMode.label} · ${disp.rxFps.roundToInt()}FPS",
-                    color = DisplayOledPalette.InkPrimary,
+                    color = DockDarkColors.InkStrong,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     fontSize = 8.sp,
@@ -977,8 +1034,14 @@ internal fun DisplayDockSection(
                     .align(Alignment.TopStart)
                     .offset { IntOffset(pillOffsetX, pillOffsetY) }
                     .onSizeChanged { pillSizePx = it }
-                    .border(1.dp, DisplayOledPalette.BorderActive)
-                    .background(DisplayOledPalette.PillBg)
+                    .border(1.dp, DockDarkColors.LiveGreen)
+                    .background(DisplayPillBg)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        pillInteractionTick++
+                    }
                     .padding(horizontal = 8.dp, vertical = 5.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
@@ -988,9 +1051,9 @@ internal fun DisplayDockSection(
                     modifier = Modifier
                         .border(
                             1.dp,
-                            if (pillDragging) DisplayOledPalette.Cyan else DisplayOledPalette.Border
+                            if (pillDragging) DockDarkColors.LiveGreen else DockDarkColors.Border
                         )
-                        .background(DisplayOledPalette.Canvas)
+                        .background(DockDarkColors.Canvas)
                         .pointerInput(Unit) {
                             detectDragGestures(
                                 onDragStart = {
@@ -1024,7 +1087,7 @@ internal fun DisplayDockSection(
                 ) {
                     Text(
                         text = "⋮⋮",
-                        color = if (pillDragging) DisplayOledPalette.Cyan else DisplayOledPalette.InkPrimary,
+                        color = if (pillDragging) DockDarkColors.LiveGreen else DockDarkColors.InkPrimary,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 8.5.sp
@@ -1036,9 +1099,9 @@ internal fun DisplayDockSection(
                 DisplayPillChip(
                     label = touchMode.label,
                     accent = when (touchMode) {
-                        DisplayTouchMode.TOUCH -> DisplayOledPalette.Cyan
-                        DisplayTouchMode.TRACKPAD -> DisplayOledPalette.LiveGreen
-                        DisplayTouchMode.VIEW_ONLY -> DisplayOledPalette.Amber
+                        DisplayTouchMode.TOUCH -> DockDarkColors.LiveGreen
+                        DisplayTouchMode.TRACKPAD -> DockDarkColors.Cyan
+                        DisplayTouchMode.VIEW_ONLY -> DockDarkColors.Yellow
                     },
                     onClick = {
                         view.performNectAdaTapHaptic()
@@ -1053,7 +1116,7 @@ internal fun DisplayDockSection(
 
                 DisplayPillChip(
                     label = scaleMode.label,
-                    accent = DisplayOledPalette.InkStrong,
+                    accent = DockDarkColors.InkStrong,
                     onClick = {
                         view.performNectAdaTapHaptic()
                         scaleMode = scaleMode.next()
@@ -1063,7 +1126,7 @@ internal fun DisplayDockSection(
 
                 DisplayPillChip(
                     label = "SYNC",
-                    accent = DisplayOledPalette.InkPrimary,
+                    accent = DockDarkColors.InkPrimary,
                     onClick = {
                         view.performNectAdaTapHaptic()
                         curOnRequestKeyframe()
@@ -1080,7 +1143,7 @@ internal fun DisplayDockSection(
                         disp.rxFps,
                         disp.rxMbps
                     ),
-                    color = DisplayOledPalette.InkPrimary,
+                    color = DockDarkColors.InkPrimary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 8.5.sp,
                     maxLines = 1,
@@ -1089,7 +1152,7 @@ internal fun DisplayDockSection(
 
                 DisplayPillChip(
                     label = "STOP",
-                    accent = DisplayOledPalette.Amber,
+                    accent = DockDarkColors.Yellow,
                     onClick = {
                         view.performNectAdaConfirmHaptic()
                         pillExpanded = false
@@ -1099,18 +1162,10 @@ internal fun DisplayDockSection(
 
                 DisplayPillChip(
                     label = "EXIT",
-                    accent = DisplayOledPalette.InkPrimary,
+                    accent = DockDarkColors.InkPrimary,
                     onClick = {
                         view.performNectAdaTapHaptic()
                         onExit()
-                    }
-                )
-
-                DisplayPillChip(
-                    label = "×",
-                    accent = DisplayOledPalette.InkMuted,
-                    onClick = {
-                        pillExpanded = false
                     }
                 )
             }
@@ -1126,8 +1181,8 @@ private fun DisplayPillChip(
 ) {
     Box(
         modifier = Modifier
-            .border(1.dp, DisplayOledPalette.Border)
-            .background(DisplayOledPalette.Canvas)
+            .border(1.dp, DockDarkColors.Border)
+            .background(DockDarkColors.Canvas)
             .clickable(onClick = onClick)
             .padding(horizontal = 7.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center

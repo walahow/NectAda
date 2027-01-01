@@ -31,8 +31,10 @@ data class DockUiState(
     val mediaTitle: String? = null,
     val mediaArtist: String? = null,
     val mediaPlaying: Boolean = false,
+    val mediaThumbnailB64: String? = null,
     val clipboardKind: ClipboardKind = ClipboardKind.EMPTY,
     val clipboardPreview: String? = null,
+    val clipboardImageB64: String? = null,
     val customMacros: List<DockMacroButton> = defaultDockMacroButtons(),
     val customMacrosSynced: Boolean = false
 )
