@@ -9,6 +9,8 @@
 
 ![NectAda Windows 11 Desktop Dashboard](docs/screenshots/desktop-dashboard.png)
 
+![NectAda Extended Display and Microphone Panels](docs/screenshots/desktop-display-mic.png)
+
 ---
 
 ## 3-Step Quick Start
