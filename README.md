@@ -11,6 +11,10 @@
 
 ![NectAda Extended Display and Microphone Panels](docs/screenshots/desktop-display-mic.png)
 
+| OLED Dock (`DECK`) | Helldivers 2 Pad (`HD2`) | Keyboard + Touchpad (`KB+PAD`) |
+| :---: | :---: | :---: |
+| ![NectAda Android OLED Dock Deck Mode](docs/screenshots/android-dock.png) | ![NectAda Android Helldivers 2 Stratagem Pad](docs/screenshots/android-hd2.png) | ![NectAda Android Keyboard and Touchpad Mode](docs/screenshots/android-kbpad.png) |
+
 ---
 
 ## 3-Step Quick Start
